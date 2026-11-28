@@ -9,7 +9,7 @@ type SafeDiagnostic = {
 const SAFE_VALUE = /^[a-zA-Z0-9._:-]{1,80}$/;
 const ORCHESTRATION_REASONS = new Set(["home_daily_context"]);
 const ORCHESTRATION_ACTIONS = new Set(["open_gift_assistant"]);
-const ASSISTANT_BEHAVIOR_VERSIONS = new Set(["assistant-2026-08-23.1", "assistant-2026-08-29.1", "assistant-2026-09-07.1", "assistant-2026-09-16.1", "assistant-2026-11-22.3"]);
+const ASSISTANT_BEHAVIOR_VERSIONS = new Set(["assistant-2026-08-23.1", "assistant-2026-08-29.1", "assistant-2026-09-07.1", "assistant-2026-09-16.1", "assistant-2026-11-22.3", "assistant-2026-11-28.1"]);
 const AI_PRICING_VERSIONS = new Set(["gpt-4.1-mini-standard-2026-08-16"]);
 
 type OrchestrationTraceInput = {
@@ -134,6 +134,12 @@ export function logSec01HostedAiAttestation(checks: {
 }
 
 /** Counters only: never titles, URLs, prices or merchant names. */
+/** Counters only: how many links in one reply were kept (evidenced) or replaced by a search link. */
+export function logAssistantLinkGuardEvent(input: { kept: number; replaced: number }): void {
+  const n = (value: number) => Number.isFinite(value) ? Math.max(0, Math.min(1000, Math.trunc(value))) : 0;
+  console.info(JSON.stringify({ level: "info", service: "happydate", scope: "assistant-chat", event: "link-guard", kept: n(input.kept), replaced: n(input.replaced), occurredAt: new Date().toISOString() }));
+}
+
 export function logProductOffersEvent(input: { ideas: number; found: number; rejected: number; rejectedCurrency: number; rejectedOverBudget: number; searchCalls: number }): void {
   const n = (value: number) => Number.isFinite(value) ? Math.max(0, Math.min(1000, Math.trunc(value))) : 0;
   console.info(JSON.stringify({ level: "info", service: "happydate", scope: "gift-ai", event: "product-offers", ideas: n(input.ideas), found: n(input.found), rejected: n(input.rejected), rejectedCurrency: n(input.rejectedCurrency), rejectedOverBudget: n(input.rejectedOverBudget), searchCalls: n(input.searchCalls), occurredAt: new Date().toISOString() }));

@@ -29,6 +29,10 @@ import { DEFAULT_LOCALE, normalizeLocale } from "@/i18n/config";
 import { buildUnifiedPersonContext } from "@/lib/person-context";
 import { ChatScopeNotFoundError, resolveVerifiedChatScope } from "@/lib/assistant/chatScope";
 import { getActiveTaskDecisions } from "@/lib/happy/taskDecisions.server";
+import { createAssistantLinkPolicy, type AssistantLinkPolicy } from "@/lib/assistant/assistantLinkGuard";
+import { offerUrlsFromGiftToolResult, withDefaultBudget } from "@/lib/assistant/giftToolResult";
+import { applicableGiftBudget, detectGiftOccasion, formatGiftBudgetContext, occasionFromCategory } from "@/lib/assistant/giftBudgetMemory";
+import { loadPersonGiftBudgets } from "@/lib/assistant/giftBudgetMemory.server";
 
 export const runtime = "nodejs";
 // Explicit so the limit is validated by the Vercel build, not inferred from plan defaults.
@@ -74,6 +78,11 @@ export async function POST(request: Request) {
   // Server-verified recipient for the gift tool; set only after context is verified.
   let toolPersonId: string | null = null;
   let toolLocale: string = parsed.data.locale;
+  // Evidence for links in this reply (ISSUE-01): user-typed URLs, the user's saved
+  // gift links and, once the gift pipeline ran, its exact offer URLs. Nothing else.
+  let linkPolicy: AssistantLinkPolicy | null = null;
+  // The one budget the user stated for this person and occasion, used when the model omits it.
+  let toolDefaultBudget: { amount: number; currency: string } | null = null;
   if (identity.kind === "authenticated" && identity.userId) {
     try {
       const rlsSession = createAssistantRlsClient(request);
@@ -186,10 +195,11 @@ export async function POST(request: Request) {
                 userId: identity.userId,
                 personId: toolPersonId,
                 locale: normalizeLocale(toolLocale) ?? DEFAULT_LOCALE,
-                args: parseSuggestGiftsArgs(giftCall.arguments),
+                args: withDefaultBudget(parseSuggestGiftsArgs(giftCall.arguments), toolDefaultBudget),
                 eventId: verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null,
                 signal,
               });
+              linkPolicy?.allow(offerUrlsFromGiftToolResult(giftResult));
               const followUpParams: ChatCompletionCreateParamsStreaming = {
                 model: ASSISTANT_CHAT_CONFIG.model,
                 temperature: ASSISTANT_CHAT_CONFIG.temperature,
@@ -321,6 +331,11 @@ export async function POST(request: Request) {
           const mergedPersonHistory = active && verifiedRequest.context.personResolutionStatus === "resolved"
             ? await loadMergedPersonHistory({ userId: identity.userId, personId: active.id, legacy: serverHappyConversations, conversation: verifiedRequest.conversation })
             : [];
+          linkPolicy = createAssistantLinkPolicy({
+            locale: verifiedRequest.locale,
+            userMessages: [verifiedRequest.message, ...verifiedRequest.conversation.filter((item) => item.role === "user").map((item) => item.content)],
+            savedUrls: serverSavedGiftLinks.map((link) => link.url),
+          });
           const homePerson = active ? homeData.people.find((person) => person.id === active.id) : null;
           const serverPersonMemoryProfile = active && homePerson ? buildUnifiedPersonContext({
             personId: active.id,
@@ -341,7 +356,18 @@ export async function POST(request: Request) {
             personId: memoryPersonId,
             conversation: verifiedRequest.conversation,
             includeRecentTurns: !active,
+            includeUnattributedTurns: Boolean(active),
+            activePersonName: active?.name ?? null,
           });
+          // Budgets the user stated for THIS person (owner RLS + user_id + person_id), newest per occasion.
+          const currentOccasion = detectGiftOccasion(verifiedRequest.message)
+            ?? occasionFromCategory(verifiedRequest.context.giftContext?.eventType === "birthday" ? "birthday" : null)
+            ?? occasionFromCategory(verifiedScope?.type === "event" || verifiedScope?.type === "task" ? homeData.events.find((event) => event.id === verifiedScope.eventId)?.category : null);
+          const budgetEntries = active && verifiedRequest.context.personResolutionStatus === "resolved"
+            ? await loadPersonGiftBudgets({ client: rlsSession.client, userId: identity.userId, personId: active.id, currentOccasion })
+            : [];
+          toolDefaultBudget = applicableGiftBudget(budgetEntries);
+          const serverGiftBudgetContext = active ? formatGiftBudgetContext({ personName: active.name, entries: budgetEntries, currentOccasion }) : null;
           return {
             request: verifiedRequest,
             serverGiftOutcomes,
@@ -349,11 +375,14 @@ export async function POST(request: Request) {
             serverPets,
             serverPersonMemoryProfile,
             serverShownGiftIdeasContext: formatShownIdeasContext(serverShownGiftIdeas),
-            serverConversationMemory,
+            serverConversationMemory: [serverConversationMemory, serverGiftBudgetContext].filter(Boolean).join("\n\n") || null,
+            linkPolicy,
           };
         } catch (error) {
           verifiedContextReady = false;
           toolPersonId = null;
+          linkPolicy = null;
+          toolDefaultBudget = null;
           // A temporary context failure must never make the conversation unavailable.
           logOperationalWarning("assistant-chat", "verified-context-fallback", {
             reason: error instanceof Error ? error.name : "unknown",

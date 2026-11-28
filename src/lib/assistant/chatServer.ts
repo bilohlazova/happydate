@@ -13,6 +13,8 @@ import type { AssistantPetContext } from "./petContext.server.ts";
 import { AI_COST_POLICY, estimateInputTokens, estimatedUsd, type AiBudget, type AiBudgetReservation, type AiTokenUsage } from "./aiBudget.ts";
 import { buildAssistantResponsePlan, classifyAssistantResponseIntent } from "./responsePlan.ts";
 import { wellbeingMode } from "./wellbeingConversation.ts";
+import { createAssistantLinkPolicy, createLinkGuardStream, type AssistantLinkPolicy } from "./assistantLinkGuard.ts";
+import { logAssistantLinkGuardEvent } from "../observability/safeLogger.ts";
 
 export type AssistantProviderMessage = AssistantConversationItem | { role: "system"; content: string };
 export type AssistantProviderOutput = {
@@ -63,7 +65,14 @@ type ChatResponseOptions = {
   serverShownGiftIdeasContext?: string | null;
   serverConversationMemory?: string | null;
   onCompleted?: (request: AssistantChatRequest, responseText: string, memoryProposal?: unknown) => Promise<void>;
+  /**
+   * Evidence for links in the reply (ISSUE-01). When absent, only URLs the user
+   * typed in this conversation stay links; every other URL becomes a labelled
+   * search link. The caller may add offer URLs to it while the reply streams.
+   */
+  linkPolicy?: AssistantLinkPolicy;
   prepareRequest?: (request: AssistantChatRequest) => Promise<{
+    linkPolicy?: AssistantLinkPolicy;
     request: AssistantChatRequest;
     serverGiftOutcomes?: readonly AssistantGiftOutcomeContext[];
     serverSavedGiftLinks?: readonly AssistantSavedGiftLinkContext[];
@@ -205,6 +214,7 @@ export async function createAssistantChatResponse(
   let serverPersonMemoryProfile = options.serverPersonMemoryProfile ?? null;
   let serverShownGiftIdeasContext = options.serverShownGiftIdeasContext ?? null;
   let serverConversationMemory = options.serverConversationMemory ?? null;
+  let linkPolicy = options.linkPolicy ?? null;
   if (options.prepareRequest) {
     try {
       const prepared = await options.prepareRequest(request);
@@ -215,6 +225,7 @@ export async function createAssistantChatResponse(
       serverPersonMemoryProfile = prepared.serverPersonMemoryProfile ?? null;
       serverShownGiftIdeasContext = prepared.serverShownGiftIdeasContext ?? null;
       serverConversationMemory = prepared.serverConversationMemory ?? null;
+      linkPolicy = prepared.linkPolicy ?? linkPolicy;
     } catch {
       await release?.();
       logger("verified context unavailable", { category: "verified_context_unavailable" });
@@ -288,18 +299,28 @@ export async function createAssistantChatResponse(
     const usage = Symbol.asyncIterator in providerOutput ? undefined : providerOutput.usage;
     const memoryProposal = Symbol.asyncIterator in providerOutput ? undefined : providerOutput.memoryProposal;
     const encoder = new TextEncoder();
+    const policy = linkPolicy ?? createAssistantLinkPolicy({
+      locale: request.locale,
+      userMessages: [request.message, ...request.conversation.filter((item) => item.role === "user").map((item) => item.content)],
+    });
+    const linkGuard = createLinkGuardStream(policy);
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         let completedText = "";
+        // The browser and happy_chat_turns receive the same guarded text.
+        const emit = (text: string) => {
+          if (!text) return;
+          if (completedText.length < 8000) completedText += text.slice(0, 8000 - completedText.length);
+          controller.enqueue(encoder.encode(text));
+        };
         try {
           for await (const chunk of output) {
             if (abort.signal.aborted) break;
             if (typeof chunk !== "string") throw Object.assign(new Error("invalid provider response"), { status: 422 });
-            if (chunk) {
-              if (completedText.length < 8000) completedText += chunk.slice(0, 8000 - completedText.length);
-              controller.enqueue(encoder.encode(chunk));
-            }
+            if (chunk) emit(linkGuard.push(chunk));
           }
+          emit(linkGuard.flush());
+          if (linkGuard.kept || linkGuard.replaced) logAssistantLinkGuardEvent({ kept: linkGuard.kept, replaced: linkGuard.replaced });
           const actualUsage = await usage;
           if (actualUsage) {
             await budgetReservation?.settle(actualUsage).catch(() => {
@@ -321,6 +342,8 @@ export async function createAssistantChatResponse(
           });
           controller.close();
         } catch (error) {
+          // Text already received is still delivered (guarded) before the error surfaces.
+          try { emit(linkGuard.flush()); } catch { /* stream already closed */ }
           if (options.signal?.aborted) controller.close();
           else {
             logger("provider stream failed", classifyAssistantProviderError(error, abort.timedOut()));

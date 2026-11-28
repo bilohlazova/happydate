@@ -14,12 +14,25 @@ export type MessageSegment =
   | { type: "text"; text: string }
   | { type: "link"; href: string; label: string };
 
+/**
+ * Same tokens as {@link parseMessageLinks}, plus `raw` (the exact source text
+ * of the link token: a bare URL without its peeled trailing punctuation, or the
+ * whole `[label](url)`) and `markdownLabel` (the sanitized label the model
+ * wrote). The server link guard and the chat save cards use this, so every
+ * surface agrees on what the URL is — there is one parser, not three.
+ */
+export type MessageToken =
+  | { type: "text"; text: string }
+  | { type: "link"; href: string; label: string; raw: string; markdownLabel: string | null };
+
 export const MAX_MESSAGE_LINK_URL_LENGTH = 2_048;
 export const MAX_BARE_LINK_LABEL_LENGTH = 48;
 export const MAX_MESSAGE_LINKS = 20;
 
 const SAFE_PROTOCOLS = new Set(["http:", "https:"]);
-const TRAILING_PUNCTUATION = new Set([".", ",", "!", "?", ";", ":", "'", "\"", "…"]);
+// Markdown emphasis/code marks and closing quotes are never the last character
+// of a real product URL, but models wrap links in them ("**https://…**").
+const TRAILING_PUNCTUATION = new Set([".", ",", "!", "?", ";", ":", "'", "\"", "…", "*", "`", "»", "”", "’"]);
 
 // 1: markdown label, 2: markdown target (one level of balanced parentheses),
 // 3: bare http(s) URL candidate.
@@ -111,7 +124,7 @@ function labelMisleadsAboutHost(label: string, url: URL): boolean {
   return !(a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`));
 }
 
-function pushText(segments: MessageSegment[], text: string) {
+function pushText(segments: MessageToken[], text: string) {
   if (!text) return;
   const last = segments[segments.length - 1];
   if (last?.type === "text") last.text += text;
@@ -119,7 +132,13 @@ function pushText(segments: MessageSegment[], text: string) {
 }
 
 export function parseMessageLinks(content: string): MessageSegment[] {
-  const segments: MessageSegment[] = [];
+  return tokenizeMessageLinks(content).map((token) =>
+    token.type === "link" ? { type: "link", href: token.href, label: token.label } : token,
+  );
+}
+
+export function tokenizeMessageLinks(content: string): MessageToken[] {
+  const segments: MessageToken[] = [];
   if (!content) return segments;
 
   let cursor = 0;
@@ -147,7 +166,7 @@ export function parseMessageLinks(content: string): MessageSegment[] {
       }
       // Never display a different site's name/URL than where the link really goes.
       const shownLabel = /^https?:\/\//i.test(label) || labelMisleadsAboutHost(label, url) ? shortUrlLabel(url) : label;
-      segments.push({ type: "link", href: url.toString(), label: shownLabel });
+      segments.push({ type: "link", href: url.toString(), label: shownLabel, raw, markdownLabel: label });
       linkCount += 1;
       continue;
     }
@@ -166,7 +185,7 @@ export function parseMessageLinks(content: string): MessageSegment[] {
       pushText(segments, raw);
       continue;
     }
-    segments.push({ type: "link", href: url.toString(), label: shortUrlLabel(url) });
+    segments.push({ type: "link", href: url.toString(), label: shortUrlLabel(url), raw: candidate, markdownLabel: null });
     linkCount += 1;
     pushText(segments, trailing);
   }

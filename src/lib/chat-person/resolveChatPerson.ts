@@ -12,6 +12,7 @@ export type ResolveChatPersonInput = {
     id: string;
     name: string;
     relation?: string | null;
+    gender?: "female" | "male" | "other" | null;
   }>;
   currentPersonId?: string | null;
 };
@@ -150,6 +151,73 @@ function ukrainianInflectedFullNameMatches(
   return people.filter((person) => matchedIds.has(person.id));
 }
 
+/**
+ * People carry a canonical relation KEY ("parent", "spouse"...), while users
+ * write the word in their own language and case ("для мами", "dla mamy",
+ * "for my mom"). Without this table "мама" never matched "parent", so no
+ * gift chat about a mother was ever attributed to her (ISSUE-02: 25 of 25
+ * production turns were stored with no person). Only unambiguous kinship words
+ * are listed; friends/family/work stay label-based to avoid wrong attribution.
+ * Gendered forms only match a person of that gender (or of unknown gender).
+ */
+type RelationWordForms = { female?: readonly string[]; male?: readonly string[]; any?: readonly string[] };
+const RELATION_WORDS: Record<string, RelationWordForms> = {
+  parent: {
+    female: [
+      "мама", "мами", "мамі", "маму", "мамою", "мамо", "мамусі", "мамуся", "мамусю", "мамочки", "мамочці", "матері", "мати", "матір", "неньки",
+      "mama", "mamy", "mamie", "mamę", "mame", "mamą", "mamo", "mamusi", "mamusia", "mamusię", "matka", "matki", "matce", "matkę", "matke",
+      "mom", "moms", "mum", "mums", "mommy", "mummy", "mother", "mothers", "mutter", "mutti", "mama's", "mom's", "mum's", "mother's",
+      "мать", "маме", "мамы", "мамой", "мамочке", "мамочку",
+    ],
+    male: [
+      "тато", "тата", "татові", "тату", "татом", "татка", "татусь", "татуся", "батько", "батька", "батькові", "батьку", "батьком",
+      "tata", "taty", "tacie", "tatę", "tate", "tatą", "tato", "tatusia", "ojciec", "ojca", "ojcu", "ojcem",
+      "dad", "dads", "daddy", "father", "fathers", "vater", "vati", "papa", "dad's", "father's",
+      "папа", "папы", "папе", "папу", "папой", "отец", "отца", "отцу", "отцом",
+    ],
+    any: ["батьків", "батькам", "rodziców", "rodzicom", "parents", "eltern", "родителей", "родителям"],
+  },
+  child: {
+    female: ["донька", "доньки", "доньці", "доньку", "донечки", "донечці", "дочка", "дочки", "дочці", "córka", "córki", "córce", "córkę", "corka", "corki", "daughter", "tochter", "дочь", "дочери", "дочку", "дочке"],
+    male: ["син", "сина", "синові", "сину", "синочка", "syn", "syna", "synowi", "synka", "son", "sohn", "сын", "сына", "сыну", "сынa"],
+  },
+  sibling: {
+    female: ["сестра", "сестри", "сестрі", "сестру", "сестричці", "siostra", "siostry", "siostrze", "siostrę", "siostre", "sister", "schwester", "сестры", "сестре"],
+    male: ["брат", "брата", "братові", "брату", "братика", "brat", "brata", "bratu", "brother", "bruder", "брату"],
+  },
+  spouse: {
+    female: ["дружина", "дружини", "дружині", "дружину", "żona", "żony", "żonie", "żonę", "zona", "zony", "zonie", "wife", "ehefrau", "жена", "жены", "жене", "жену"],
+    male: ["чоловіка", "чоловікові", "чоловіку", "mąż", "męża", "mężowi", "maz", "meza", "husband", "ehemann", "муж", "мужа", "мужу"],
+  },
+  partner: {
+    female: ["партнерка", "партнерки", "партнерці", "партнерку", "partnerka", "partnerki", "partnerce", "partnerkę", "girlfriend", "partnerin"],
+    male: ["партнер", "партнера", "партнерові", "partnera", "partnerowi", "boyfriend"],
+    any: ["partner"],
+  },
+};
+
+function relationWordsFor(relation: string, gender: "female" | "male" | "other" | null | undefined): Set<string> {
+  const forms = RELATION_WORDS[relation];
+  if (!forms) return new Set();
+  const words = [
+    ...(forms.any ?? []),
+    ...(gender !== "male" ? forms.female ?? [] : []),
+    ...(gender !== "female" ? forms.male ?? [] : []),
+  ];
+  return new Set(words.map((word) => normalize(word)).filter(Boolean));
+}
+
+function relationWordMatches(
+  messageTokens: string[],
+  people: ResolveChatPersonInput["people"],
+): ResolveChatPersonInput["people"] {
+  return people.filter((person) => {
+    if (!person.relation) return false;
+    const words = relationWordsFor(person.relation, person.gender);
+    return words.size > 0 && messageTokens.some((token) => words.has(token));
+  });
+}
+
 function relationTokenMatches(messageToken: string, relationToken: string): boolean {
   if (messageToken === relationToken) return true;
   return relationToken.length >= 4 && messageToken === `${relationToken}а`;
@@ -238,7 +306,8 @@ export function resolveChatPerson({
   );
   if (inflectedFirstName) return inflectedFirstName;
 
-  const relation = uniqueResolution(relationMatches(messageTokens, people), "relation");
+  const relationCandidates = [...relationMatches(messageTokens, people), ...relationWordMatches(messageTokens, people)];
+  const relation = uniqueResolution(relationCandidates, "relation");
   if (relation) return relation;
 
   if (currentPersonId && people.some((person) => person.id === currentPersonId)) {

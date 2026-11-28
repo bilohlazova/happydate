@@ -98,7 +98,7 @@ export async function runSuggestGiftsTool(input: {
           ? { productName: idea.offer.productName, merchant: idea.offer.merchant, url: idea.offer.url, price: idea.offer.price, currency: idea.offer.currency, checkedAt: idea.offer.checkedAt, urlOrigin: idea.offer.provenance.origin, availability: idea.offer.provenance.availability, productConfirmation: idea.offer.provenance.productConfirmation, priceFreshness: idea.offer.provenance.priceFreshness }
           : null,
       })),
-      note: "estimatedPrice is a model estimate. An offer, when present, is a real product page found by live web search at checkedAt: share its link and price, and tell the user to check the current price and stock before buying. Ideas without an offer have no verified product.",
+      note: "estimatedPrice is a model estimate. An offer, when present, is the exact page returned by live web search at checkedAt; availability, product match and price were not checked: you may share its exact url and price and must tell the user to check them before buying. Ideas without an offer have no product page: never write a URL for them (the app replaces any other URL with a search link).",
     });
   } catch (error) {
     if (error instanceof AiExecutionError && (error.code === "daily_ai_budget_exceeded" || error.code === "rate_limited")) {

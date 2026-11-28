@@ -6,6 +6,7 @@ import { ASSISTANT_CHAT_CONFIG } from "./chatConfig";
 import {
   CONTEXT_MAX_RECENT_TURNS,
   CONTEXT_MAX_SUMMARIES,
+  CONTEXT_MAX_UNATTRIBUTED_TURNS,
   dropTurnsAlreadyInConversation,
   selectPersonHistoryForPrompt,
   type PersonHistoryTurn,
@@ -69,6 +70,12 @@ export async function loadConversationMemoryContext(input: {
   conversation: ReadonlyArray<{ role: string; content: string }>;
   /** False when the person profile already carries that person's latest exchanges. */
   includeRecentTurns?: boolean;
+  /**
+   * While a person is active, also show the latest exchanges in which NO person
+   * was identified, labelled as such (HD-MEM-001). Never another person's turns.
+   */
+  includeUnattributedTurns?: boolean;
+  activePersonName?: string | null;
 }): Promise<string | null> {
   try {
     const client = adminClient();
@@ -83,8 +90,19 @@ export async function loadConversationMemoryContext(input: {
       summariesQuery = summariesQuery.or(`person_id.eq.${input.personId},person_id.is.null`);
       turnsQuery = turnsQuery.eq("person_id", input.personId!);
     }
-    const [summariesResult, turnsResult] = await Promise.all([summariesQuery, turnsQuery]);
+    const unattributedQuery = input.includeUnattributedTurns
+      ? client.from("happy_chat_turns")
+        .select("id,person_id,scope,user_message,happy_response,created_at")
+        .eq("user_id", input.userId).is("person_id", null)
+        .order("created_at", { ascending: false }).limit(CONTEXT_MAX_UNATTRIBUTED_TURNS + 12)
+      : null;
+    const [summariesResult, turnsResult, unattributedResult] = await Promise.all([summariesQuery, turnsQuery, unattributedQuery]);
     if (summariesResult.error || turnsResult.error) return null;
+    const unattributed = unattributedResult && !unattributedResult.error
+      ? dropTurnsAlreadyInConversation((unattributedResult.data ?? []).map((row) => toTurn(row as TurnRow)), input.conversation)
+        .filter((turn) => turn.personId === null)
+        .slice(0, CONTEXT_MAX_UNATTRIBUTED_TURNS)
+      : [];
     const summaries: StoredSummary[] = (summariesResult.data ?? []).map((row) => ({
       id: row.id, personId: row.person_id, summary: row.summary, topics: row.topics ?? [],
       coversUntil: row.covers_until, createdAt: row.created_at,
@@ -97,7 +115,10 @@ export async function loadConversationMemoryContext(input: {
       const { data } = await client.from("people").select("id,name").eq("user_id", input.userId).in("id", personIds);
       for (const person of data ?? []) if (person.name) names.set(person.id, person.name);
     }
-    return formatConversationMemoryContext({ summaries, recentTurns: turns, personNames: names });
+    return formatConversationMemoryContext({
+      summaries, recentTurns: turns, personNames: names,
+      unattributedTurns: unattributed, activePersonName: input.activePersonName ?? null,
+    });
   } catch {
     logOperationalWarning("assistant-chat", "conversation-memory-load-skipped");
     return null;

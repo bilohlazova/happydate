@@ -335,6 +335,7 @@ export async function POST(request: Request) {
             locale: verifiedRequest.locale,
             userMessages: [verifiedRequest.message, ...verifiedRequest.conversation.filter((item) => item.role === "user").map((item) => item.content)],
             savedUrls: serverSavedGiftLinks.map((link) => link.url),
+            privateNames: homeData.people.map((person) => person.name),
           });
           const homePerson = active ? homeData.people.find((person) => person.id === active.id) : null;
           const serverPersonMemoryProfile = active && homePerson ? buildUnifiedPersonContext({

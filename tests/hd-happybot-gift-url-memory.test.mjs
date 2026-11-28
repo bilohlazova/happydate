@@ -109,6 +109,14 @@ test("search links carry product words, never personal context, and are bounded"
   assert.deepEqual(hrefs(guardAssistantLinks("https://fake.example/p999999", createAssistantLinkPolicy({ locale: "uk" })).text), []);
 });
 
+test("privacy: the user's people's names never travel in a search link", () => {
+  const policy = createAssistantLinkPolicy({ locale: "uk", privateNames: ["Анна Коваль", "Olena"] });
+  const guarded = guardAssistantLinks("[Набір для вишивання для Анни Коваль](https://fake.example/a) і [Krem dla Oleny](https://fake.example/b)", policy).text;
+  const queries = hrefs(guarded).map((href) => new URL(href).searchParams.get("q"));
+  assert.deepEqual(queries, ["Набір для вишивання для", "Krem dla"]);
+  assert.equal(/Анн|Коваль|Olen/i.test(guarded.replace(/\[Шукати:[^\]]*\]/g, "")), false);
+});
+
 test("streamed guard output equals one-shot guard for 3000 random chunkings", () => {
   const policy = createAssistantLinkPolicy({ locale: "uk", savedUrls: ["https://www.savedshop.example/zestaw-do-malowania/"] });
   const text = [

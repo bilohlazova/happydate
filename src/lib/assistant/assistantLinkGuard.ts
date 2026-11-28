@@ -42,6 +42,8 @@ export type AssistantLinkPolicy = {
   /** Adds URLs that became evidenced during the request (offers from the gift pipeline). */
   allow(urls: Iterable<string>): void;
   isAllowed(url: string): boolean;
+  /** Removes the user's people's names from a search query before it leaves the app in a link. */
+  scrubQuery(query: string): string;
   readonly locale: string;
 };
 
@@ -53,7 +55,14 @@ export function createAssistantLinkPolicy(input: {
   savedUrls?: readonly string[];
   /** Exact offer URLs from the product-search pipeline. */
   offerUrls?: readonly string[];
+  /** Names of the user's people; never put into a search link ("Набір для Анни" → "Набір для"). */
+  privateNames?: readonly string[];
 }): AssistantLinkPolicy {
+  const stems = [...new Set((input.privateNames ?? [])
+    .flatMap((name) => name.toLocaleLowerCase().split(/[\s-]+/))
+    .map((part) => part.replace(/[^\p{L}\p{N}]/gu, ""))
+    .filter((part) => part.length >= 3)
+    .map((part) => (part.length >= 4 ? part.slice(0, -1) : part)))];
   const allowed = new Set<string>();
   const add = (raw: string) => {
     const url = normalizeEvidenceUrl(raw);
@@ -66,6 +75,13 @@ export function createAssistantLinkPolicy(input: {
     locale: input.locale,
     allow(urls) {
       for (const url of urls) add(url);
+    },
+    scrubQuery(query) {
+      if (!stems.length) return query;
+      return query.split(/\s+/).filter((word) => {
+        const lower = word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+        return !stems.some((stem) => lower.startsWith(stem));
+      }).join(" ");
     },
     isAllowed(raw) {
       if (isGiftSearchUrl(raw)) return true;
@@ -125,10 +141,10 @@ export function queryFromUrlPath(href: string): string {
   return text ? cleanQuery(`${text} ${host}`) : "";
 }
 
-function replacementFor(token: { href: string; markdownLabel: string | null }, locale: string): string {
+function replacementFor(token: { href: string; markdownLabel: string | null }, policy: AssistantLinkPolicy): string {
   const label = token.markdownLabel && !looksLikeUrlOrDomain(token.markdownLabel) ? cleanQuery(token.markdownLabel) : "";
-  const query = label || queryFromUrlPath(token.href);
-  const searchWord = SEARCH_LABEL[locale] ?? SEARCH_LABEL.en;
+  const query = cleanQuery(policy.scrubQuery(label || queryFromUrlPath(token.href)));
+  const searchWord = SEARCH_LABEL[policy.locale] ?? SEARCH_LABEL.en;
   if (!query) {
     // Nothing to search for: keep the shop name as plain text, never as a link.
     let host = "";
@@ -157,7 +173,7 @@ export function guardAssistantLinks(text: string, policy: AssistantLinkPolicy): 
       continue;
     }
     replaced += 1;
-    out += replacementFor(token, policy.locale);
+    out += replacementFor(token, policy);
   }
   return { text: out, replaced, kept };
 }

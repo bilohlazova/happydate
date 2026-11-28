@@ -157,18 +157,15 @@ test("saved ideas stay per person and per user at the data boundary", async () =
   assert.match(exporter, /exportOwnedRows\("gift_links", user\.id\)/, "export still covers gift_links unchanged");
 });
 
-test("the chat and the profile mark links as unchecked in every locale, without inventing verified claims", async () => {
-  const view = await source("src/components/chat-assistant/ConversationView.tsx");
-  assert.match(view, /createUrlEvidenceRegistry/);
-  assert.match(view, /link-unverified-note/);
+// HD-AUDIT 2026-11-28: this branch carries PR #30's core (provenance + exact-source
+// offers) and its profile label. The chat-card origin labels of PR #30 (commit
+// b3abdc2, ConversationView/assistant.json) conflict with the merged HD-CHAT-002 UI
+// and are superseded by the server link guard, so they are not part of this patch;
+// see tests/hd-happybot-gift-url-memory.test.mjs for the chat-side guarantees.
+test("the profile marks saved links as unchecked in every locale, without inventing verified claims", async () => {
   const manager = await source("src/components/people/PersonGiftManager.tsx");
   assert.match(manager, /data-url-origin="saved_unverified"/);
   for (const locale of ["en", "uk", "pl", "de", "ru"]) {
-    const assistant = JSON.parse(await source(`messages/${locale}/assistant.json`));
-    for (const key of ["userProvided", "savedUnverified", "searchSourced", "unknown"]) {
-      assert.ok(assistant.giftLinks.origin[key]?.length > 5, `${locale} origin.${key}`);
-    }
-    assert.ok(assistant.giftLinks.unverifiedNote.length > 20, `${locale} note`);
     const person = JSON.parse(await source(`messages/${locale}/person.json`));
     assert.ok(person.profileUi.gifts.linkUnverified.length > 10, `${locale} linkUnverified`);
   }

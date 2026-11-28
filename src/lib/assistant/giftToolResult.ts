@@ -29,3 +29,16 @@ export function withDefaultBudget<T extends { budget_amount?: unknown; budget_cu
   if (hasAmount || !fallback) return args;
   return { ...args, budget_amount: fallback.amount, budget_currency: fallback.currency };
 }
+
+/**
+ * Drops a budget the model passed but the user never stated (no invented
+ * ceilings). `isStated` is giftBudgetMemory.isStatedBudgetAmount bound to the
+ * user's own texts and budget memory of this request.
+ */
+export function withoutUnstatedBudget<T extends { budget_amount?: unknown; budget_currency?: unknown }>(
+  args: T,
+  isStated: (amount: unknown) => boolean,
+): T {
+  if (args.budget_amount === null || args.budget_amount === undefined) return args;
+  return isStated(args.budget_amount) ? args : { ...args, budget_amount: null, budget_currency: null };
+}

@@ -1,9 +1,12 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { logOperationalWarning } from "@/lib/observability/safeLogger";
-import { buildGiftBudgetMemory, type BudgetSourceTurn, type GiftBudgetEntry, type GiftOccasionKey } from "./giftBudgetMemory";
+import { BUDGET_PREFILTER_PG_REGEX, buildGiftBudgetMemory, type BudgetSourceTurn, type GiftBudgetEntry, type GiftOccasionKey } from "./giftBudgetMemory";
 
-const BUDGET_TURN_LIMIT = 150;
+/** Candidate (budget-mentioning) messages per person and table. Ordinary messages never count toward it. */
+export const BUDGET_TURN_LIMIT = 100;
+/** Used only if the server-side prefilter is rejected; then the newest messages of any kind are read. */
+const UNFILTERED_FALLBACK_LIMIT = 200;
 
 /**
  * Reads only the USER's messages already attributed to this person, through the
@@ -20,22 +23,24 @@ export async function loadPersonGiftBudgets(input: {
   now?: Date;
 }): Promise<GiftBudgetEntry[]> {
   try {
-    const [current, legacy] = await Promise.all([
-      input.client.from("happy_chat_turns")
-        .select("user_message,created_at")
-        .eq("user_id", input.userId).eq("person_id", input.personId)
-        .order("created_at", { ascending: false }).limit(BUDGET_TURN_LIMIT),
-      input.client.from("person_happy_conversations")
-        .select("user_message,created_at")
-        .eq("user_id", input.userId).eq("person_id", input.personId)
-        .order("created_at", { ascending: false }).limit(BUDGET_TURN_LIMIT),
-    ]);
+    const read = (table: "happy_chat_turns" | "person_happy_conversations", prefiltered: boolean) => {
+      let query = input.client.from(table)
+        .select("id,user_message,created_at")
+        .eq("user_id", input.userId).eq("person_id", input.personId);
+      if (prefiltered) query = query.filter("user_message", "imatch", BUDGET_PREFILTER_PG_REGEX);
+      return query.order("created_at", { ascending: false }).limit(prefiltered ? BUDGET_TURN_LIMIT : UNFILTERED_FALLBACK_LIMIT);
+    };
+    const readWithFallback = async (table: "happy_chat_turns" | "person_happy_conversations") => {
+      const filtered = await read(table, true);
+      return filtered.error ? read(table, false) : filtered;
+    };
+    const [current, legacy] = await Promise.all([readWithFallback("happy_chat_turns"), readWithFallback("person_happy_conversations")]);
     const turns: BudgetSourceTurn[] = [];
     for (const result of [current, legacy]) {
       if (result.error) continue;
-      for (const row of (result.data ?? []) as Array<{ user_message?: unknown; created_at?: unknown }>) {
+      for (const row of (result.data ?? []) as Array<{ id?: unknown; user_message?: unknown; created_at?: unknown }>) {
         if (typeof row.user_message === "string" && typeof row.created_at === "string") {
-          turns.push({ userMessage: row.user_message, createdAt: row.created_at });
+          turns.push({ userMessage: row.user_message, createdAt: row.created_at, id: typeof row.id === "string" ? row.id : null });
         }
       }
     }

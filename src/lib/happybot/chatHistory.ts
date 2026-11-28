@@ -1,6 +1,7 @@
 import type { ChatMessage } from "../../components/chat-assistant/types.ts";
 import type { ChatScopeInput } from "../assistant/chatScope.contract.ts";
 import type { ChatGiftRequestInput } from "../assistant/chatOwnership.ts";
+import { createAssistantLinkPolicy, guardAssistantLinks, isGuardedBehaviorVersion } from "../assistant/assistantLinkGuard.ts";
 
 /**
  * Pure rules of the unified HappyBot history (HD-CHAT-002 Phase 1C). No React, no I/O.
@@ -10,7 +11,10 @@ import type { ChatGiftRequestInput } from "../assistant/chatOwnership.ts";
  * - a turn is stored with the request scope; gift chats are stored as scope "global" (with the person
  *   id when known), event/task chats under their own scope. Without an event/task/gift column
  *   (no migration in this phase) those cannot be told from a plain global chat, so
- * - global segment  = scope "global" AND no person id;
+ * - global segment  = scope "global" AND (no person id OR written at behavior version >=
+ *   assistant-2026-11-28.1): since then the server attributes plain global chats to the person they
+ *   are about and stores gift-flow chats as scope "event"; older global rows with a person id may be
+ *   gift chats and are never restored;
  * - person segment  = scope "person" AND that person id;
  * - gift, event and task conversations are not restored (they stay in server-side memory only).
  * History is only displayed and sent as conversation context of its OWN segment; it is never
@@ -25,6 +29,8 @@ export type StoredChatTurn = {
   userMessage: string;
   happyResponse: string;
   createdAt: string;
+  /** behavior_version of the stored reply; replies older than the link guard are re-guarded on restore. */
+  behaviorVersion?: string | null;
 };
 
 export type HistorySegment = { kind: "global" } | { kind: "person"; personId: string };
@@ -42,7 +48,10 @@ export function historySegmentFor(scope: ChatScopeInput | undefined, giftRequest
 
 export function turnBelongsToSegment(turn: StoredChatTurn, segment: HistorySegment, ownerId: string): boolean {
   if (turn.userId !== ownerId) return false;
-  if (segment.kind === "global") return turn.scope === "global" && turn.personId === null;
+  // A global turn with a person id belongs to the global history only if it was written by a server that
+  // stores gift-flow chats as scope "event" (behavior version >= the link guard). Older such rows may be
+  // gift-flow conversations and stay out, exactly as HD-CHAT-002 Phase 1C decided.
+  if (segment.kind === "global") return turn.scope === "global" && (turn.personId === null || isGuardedBehaviorVersion(turn.behaviorVersion));
   return turn.scope === "person" && turn.personId === segment.personId;
 }
 
@@ -79,10 +88,21 @@ export function mergeLegacyTurns(primary: readonly StoredChatTurn[], legacy: rea
   return dedupeTurns(merged).reverse();
 }
 
-export function turnsToMessages(turns: readonly StoredChatTurn[]): ChatMessage[] {
+/**
+ * Replies stored before the server link guard can carry model-invented product URLs (production:
+ * 404 pages, placeholder ids). Restoring them verbatim made those links clickable and saveable
+ * again and sent them back to the model. They are re-guarded with the only evidence still known
+ * for an old reply: URLs the user typed in that exchange. Everything else becomes a search link.
+ */
+export function restoredAssistantText(turn: Pick<StoredChatTurn, "userMessage" | "happyResponse" | "behaviorVersion">, locale = "en"): string {
+  if (isGuardedBehaviorVersion(turn.behaviorVersion)) return turn.happyResponse;
+  return guardAssistantLinks(turn.happyResponse, createAssistantLinkPolicy({ locale, userMessages: [turn.userMessage] })).text;
+}
+
+export function turnsToMessages(turns: readonly StoredChatTurn[], locale = "en"): ChatMessage[] {
   return turns.flatMap((turn): ChatMessage[] => [
     { id: `history-${turn.id}-user`, role: "user", content: turn.userMessage, personId: turn.personId, status: "complete" },
-    { id: `history-${turn.id}-assistant`, role: "assistant", content: turn.happyResponse, personId: turn.personId, status: "complete" },
+    { id: `history-${turn.id}-assistant`, role: "assistant", content: restoredAssistantText(turn, locale), personId: turn.personId, status: "complete" },
   ]);
 }
 

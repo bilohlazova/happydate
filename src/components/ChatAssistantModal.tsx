@@ -225,7 +225,7 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
     historyAbortRef.current = controller;
     const timeout = setTimeout(() => controller.abort(), 6_000);
     setHistoryStatus("loading");
-    loadSegmentHistory({ ownerId: owner, segment, signal: controller.signal })
+    loadSegmentHistory({ ownerId: owner, segment, signal: controller.signal, locale: localeRef.current })
       .then((history) => {
         if (!mountedRef.current || controller.signal.aborted || ownerIdRef.current !== owner) return;
         if (history.length) setMessages((current) => mergeHydratedHistory(history, current));

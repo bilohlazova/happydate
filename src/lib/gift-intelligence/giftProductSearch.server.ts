@@ -15,8 +15,17 @@ import {
 
 export const PRODUCT_SEARCH_TIMEOUT_MS = 40_000;
 const PRODUCT_SEARCH_MAX_OUTPUT_TOKENS = 1_500;
-/** OpenAI bills web search per call (about $0.01); expressed in input-token units of the cost policy. */
-const SEARCH_CALL_COST_UNITS = Math.ceil(0.01 / (AI_COST_POLICY.inputUsdPerMillion / 1_000_000));
+/**
+ * Per web_search call OpenAI bills $10 / 1k calls ($0.01) PLUS "search content tokens" at the model's
+ * input rate; for gpt-4.1-mini on the non-preview tool that is a fixed 8 000-token block per call
+ * (developers.openai.com/api/docs/pricing, checked 2026-11-28). Both are expressed in input-token
+ * units of the cost policy and reserved up front. Whether usage.input_tokens already contains the
+ * 8 000-token block is UNVERIFIED; adding it at settlement may count it twice, which only makes the
+ * SEC-01 daily budget stricter, never looser. Verify against the OpenAI usage page in the live test.
+ */
+const SEARCH_FEE_UNITS_PER_CALL = Math.ceil(0.01 / (AI_COST_POLICY.inputUsdPerMillion / 1_000_000));
+export const SEARCH_CONTENT_TOKENS_PER_CALL = 8_000;
+const SEARCH_CALL_COST_UNITS = SEARCH_FEE_UNITS_PER_CALL + SEARCH_CONTENT_TOKENS_PER_CALL;
 /** Hard provider-side cap on search calls per request; the full fee for all of them is reserved up front. */
 export const PRODUCT_SEARCH_MAX_TOOL_CALLS = 3;
 

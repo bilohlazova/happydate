@@ -37,11 +37,22 @@ export type BudgetStatement = {
   occasion: GiftOccasionKey | null;
 };
 
-export type BudgetSourceTurn = { userMessage: string; createdAt: string };
+export type BudgetSourceTurn = { userMessage: string; createdAt: string; id?: string | null };
 
 export type BudgetApplicability = "applies" | "confirm_occasion" | "other_occasion" | "stale" | "currency_unknown";
 
+/**
+ * Logical record (Phase 1.1): user + person are the query scope; memoryType is
+ * always "gift_budget"; source is the user's own message (sourceTurnId); the
+ * "confidence" is the applicability verdict plus the rule that only user text
+ * counts. Nothing is persisted separately, so deleting the source message
+ * deletes the budget.
+ */
 export type GiftBudgetEntry = BudgetStatement & {
+  memoryType: "gift_budget";
+  source: "user_message";
+  sourceTurnId: string | null;
+  statedAt: string;
   statedOn: string;
   applicability: BudgetApplicability;
 };
@@ -98,10 +109,27 @@ function currencyOf(word: string | undefined): string | null {
   return null;
 }
 
+/** "Forget the budget" / "no budget": supersedes older budgets instead of being guessed around. */
+const BUDGET_CLEAR = /без\s+бюджет|бюджет\s+(не\s+важлив|не\s+має\s+значенн|не\s+важен|не\s+имеет\s+значени)|забудь(те)?\s+(про\s+)?бюджет|no\s+budget|budget\s+(doesn'?t|does\s+not)\s+matter|forget\s+(about\s+)?the\s+budget|bez\s+budż?etu|budż?et\s+nie\s+ma\s+znaczenia|zapomnij\s+o\s+budż?ecie|kein\s+budget|ohne\s+budget|budget\s+egal/iu;
+
 const BUDGET_CUE = /бюджет|budż?et|budget|не\s+більше|не\s+дорожч|максимум|до\s+\d|nie\s+więcej|nie\s+droż|maks|max\b|up\s+to|under\s+\d|höchstens|bis\s+(zu\s+)?\d|не\s+больше|не\s+дороже|в\s+межах|w\s+granicach|у\s+межах|в\s+пределах/iu;
 const NUMBER = String.raw`\d{1,3}(?:[  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
 const PREFIX_CURRENCY = new RegExp(String.raw`([€$£₴])\s?(${NUMBER})(?:\s*[-–—]\s*[€$£₴]?\s?(${NUMBER}))?`, "gu");
 const AMOUNT = new RegExp(String.raw`(?<![\p{L}\p{N}])(${NUMBER})(?:\s*(?:[-–—]|до|do|to|bis)\s*(${NUMBER}))?\s*([\p{L}₴€$£]{1,9}\.?)?`, "gu");
+
+/**
+ * Server-side prefilter (Postgres ARE, case-insensitive `imatch`): a superset of
+ * every message the extractor can read a budget or a budget-clear from. Lets the
+ * loader fetch only candidate turns, so a budget is not pushed out of the
+ * window by ordinary messages (only by 100 newer budget messages about the same
+ * person). Kept in sync with BUDGET_CUE / BUDGET_CLEAR / CURRENCY_WORDS by tests.
+ */
+export const BUDGET_PREFILTER_PG_REGEX = [
+  "бюджет", "budż?et", "budzet", "budget", "не\\s+більше", "не\\s+дорожч", "максимум", "до\\s+\\d", "nie\\s+więcej", "nie\\s+droż",
+  "maks", "max", "up\\s+to", "under\\s+\\d", "höchstens", "bis\\s+(zu\\s+)?\\d", "не\\s+больше", "не\\s+дороже", "межах", "granicach", "пределах",
+  "pln", "zł", "zl", "злот", "грн", "гривн", "гривен", "uah", "hrn", "₴", "eur", "євро", "евро", "€", "usd", "\\$", "dollar", "долар", "доллар",
+  "gbp", "pound", "£", "фунт", "chf", "франк", "czk", "kč", "kc", "крон",
+].join("|");
 
 function toNumber(raw: string): number {
   return Number(raw.replace(/[  ]/g, "").replace(",", "."));
@@ -116,23 +144,25 @@ function valid(amount: number): boolean {
  * cue ("бюджет", "do 200 zł", "up to $50") or an explicit currency count, so
  * dates, ages and quantities ("3 книги", "75 ml") are not mistaken for money.
  */
-export function extractBudgetStatements(message: string): BudgetStatement[] {
+type PositionedStatement = BudgetStatement & { index: number };
+
+function extractPositioned(message: string): PositionedStatement[] {
   const text = message.slice(0, 4_000);
   const occasion = detectGiftOccasion(text);
   const hasCue = BUDGET_CUE.test(text);
-  const found: BudgetStatement[] = [];
+  const found: PositionedStatement[] = [];
   const seen = new Set<string>();
-  const push = (amount: number, min: number | null, currency: string | null) => {
+  const push = (amount: number, min: number | null, currency: string | null, index: number) => {
     if (!valid(amount)) return;
     const key = `${amount}|${currency ?? ""}`;
     if (seen.has(key)) return;
     seen.add(key);
-    found.push({ amount, minAmount: min !== null && valid(min) && min < amount ? min : null, currency, occasion });
+    found.push({ amount, minAmount: min !== null && valid(min) && min < amount ? min : null, currency, occasion, index });
   };
   for (const match of text.matchAll(PREFIX_CURRENCY)) {
     const first = toNumber(match[2]);
     const second = match[3] ? toNumber(match[3]) : null;
-    push(second ?? first, second === null ? null : first, currencyOf(match[1]));
+    push(second ?? first, second === null ? null : first, currencyOf(match[1]), match.index ?? 0);
   }
   for (const match of text.matchAll(AMOUNT)) {
     const before = text.slice(Math.max(0, (match.index ?? 0) - 2), match.index ?? 0);
@@ -146,9 +176,38 @@ export function extractBudgetStatements(message: string): BudgetStatement[] {
     const second = match[2] ? toNumber(match[2]) : null;
     // Years and dates are not budgets.
     if (!currency && (/^(19|20)\d{2}$/.test(match[1]) || /^\d{1,2}[.,]\d{1,2}$/.test(match[1]))) continue;
-    push(second ?? first, second === null ? null : first, currency);
+    push(second ?? first, second === null ? null : first, currency, match.index ?? 0);
   }
-  return found;
+  return found.sort((a, b) => a.index - b.index);
+}
+
+/**
+ * Budget amounts the user stated in one message. Only messages with a budget
+ * cue ("бюджет", "do 200 zł", "up to $50") or an explicit currency count, so
+ * dates, ages and quantities ("3 книги", "75 ml") are not mistaken for money.
+ */
+export function extractBudgetStatements(message: string): BudgetStatement[] {
+  return extractPositioned(message).map(({ index: _index, ...statement }) => statement);
+}
+
+const CUE_NEAR = new RegExp(BUDGET_CUE.source, "giu");
+
+/**
+ * The one budget of a message: the only amount, or — when a price is mentioned
+ * next to the budget ("krem za 89 zł, ale budżet 200 zł") — the single amount
+ * that directly follows a budget cue. Anything else is ambiguous (null).
+ */
+export function extractBudgetStatement(message: string): BudgetStatement | "clear" | null {
+  if (BUDGET_CLEAR.test(message)) return "clear";
+  const all = extractPositioned(message);
+  if (all.length === 1) { const { index: _index, ...only } = all[0]; return only; }
+  if (all.length < 2) return null;
+  const text = message.slice(0, 4_000);
+  const cueEnds = [...text.matchAll(CUE_NEAR)].map((match) => (match.index ?? 0) + match[0].length);
+  const near = all.filter((statement) => cueEnds.some((end) => statement.index >= end - 6 && statement.index - end <= 24));
+  if (near.length !== 1) return null;
+  const { index: _index, ...picked } = near[0];
+  return picked;
 }
 
 function daysBetween(fromIso: string, to: Date): number {
@@ -182,21 +241,48 @@ export function buildGiftBudgetMemory(input: {
     .filter((turn) => typeof turn.userMessage === "string" && typeof turn.createdAt === "string")
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .slice(0, MAX_SOURCE_TURNS);
+  const cleared = new Set<string>();
   for (const turn of ordered) {
-    const statements = extractBudgetStatements(turn.userMessage);
-    if (statements.length !== 1) continue;
-    const [statement] = statements;
+    const statement = extractBudgetStatement(turn.userMessage);
+    if (!statement) continue;
+    if (statement === "clear") {
+      const occasion = detectGiftOccasion(turn.userMessage);
+      if (!occasion) break; // "forget the budget": nothing older is used, for any occasion
+      cleared.add(occasion);
+      continue;
+    }
     const key = statement.occasion ?? "none";
-    if (latest.has(key)) continue; // a newer statement for this occasion already superseded it
+    if (latest.has(key) || cleared.has(key)) continue; // a newer statement for this occasion replaced it
     const ageDays = daysBetween(turn.createdAt, now);
     latest.set(key, {
       ...statement,
+      memoryType: "gift_budget",
+      source: "user_message",
+      sourceTurnId: turn.id ?? null,
+      statedAt: turn.createdAt,
       statedOn: turn.createdAt.slice(0, 10),
       applicability: applicabilityOf(statement, ageDays, input.currentOccasion),
     });
   }
   const rank: Record<BudgetApplicability, number> = { applies: 0, currency_unknown: 1, confirm_occasion: 2, stale: 3, other_occasion: 4 };
   return [...latest.values()].sort((a, b) => rank[a.applicability] - rank[b.applicability] || b.statedOn.localeCompare(a.statedOn));
+}
+
+/**
+ * A budget the MODEL passes to suggest_gifts is accepted only if the user
+ * actually stated that amount (in the current message, the live conversation's
+ * user turns, or budget memory). Otherwise it was invented and is dropped, so
+ * "no budget known" never turns into a made-up ceiling.
+ */
+export function isStatedBudgetAmount(amount: unknown, input: { userTexts: readonly string[]; entries: readonly GiftBudgetEntry[] }): boolean {
+  if (typeof amount !== "number" || !Number.isFinite(amount)) return false;
+  if (input.entries.some((entry) => entry.amount === amount || entry.minAmount === amount)) return true;
+  for (const text of input.userTexts) {
+    for (const match of text.slice(0, 4_000).matchAll(new RegExp(NUMBER, "gu"))) {
+      if (toNumber(match[0]) === amount) return true;
+    }
+  }
+  return false;
 }
 
 /** The single budget the gift pipeline may use without asking, or null. */

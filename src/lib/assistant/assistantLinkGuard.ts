@@ -20,13 +20,13 @@
  * No network requests are made here: availability is never "checked", so
  * there is no SSRF surface. Pure module, safe for server and client tests.
  */
-import { normalizeEvidenceUrl, extractEvidenceUrls } from "../gift-intelligence/urlProvenance.ts";
+import { normalizeEvidenceUrl } from "../gift-intelligence/urlProvenance.ts";
 import { tokenizeMessageLinks } from "./messageLinks.ts";
 
 /** Search page used for unverified ideas. A results page always loads; a guessed product page may not. */
 export const GIFT_SEARCH_HOST = "www.google.com";
 const GIFT_SEARCH_PATH = "/search";
-const MAX_QUERY_LENGTH = 120;
+const MAX_QUERY_LENGTH = 80;
 /** Longest tail held back while streaming so a URL split across chunks is guarded as a whole. */
 export const LINK_GUARD_MAX_HOLD = 2_400;
 
@@ -38,10 +38,44 @@ const SEARCH_LABEL: Record<string, string> = {
   ru: "Искать",
 };
 
+/** Replies stored before this behavior version were never guarded (legacy, unverified URLs). */
+export const LINK_GUARD_SINCE_BEHAVIOR_VERSION = "assistant-2026-11-28.1";
+
+export function isGuardedBehaviorVersion(version: string | null | undefined): boolean {
+  return typeof version === "string" && /^assistant-\d{4}-\d{2}-\d{2}\.\d+$/.test(version) && version >= LINK_GUARD_SINCE_BEHAVIOR_VERSION;
+}
+
+/**
+ * Where an allowed URL came from. Never "verified": nothing here checks a page.
+ *   user_provided    — typed by the user in this conversation
+ *   saved_unverified — in the user's gift_links (may itself be an old model URL)
+ *   search_sourced   — exact URL returned by the product-search provider in this request
+ */
+export type AllowedLinkOrigin = "user_provided" | "saved_unverified" | "search_sourced";
+
+const ORIGIN_NOTE: Record<"saved_unverified" | "search_sourced", Record<string, string>> = {
+  saved_unverified: {
+    uk: "збережене вами, не перевірене",
+    pl: "zapisany przez Ciebie, niesprawdzony",
+    en: "saved by you, not checked",
+    de: "von dir gespeichert, nicht geprüft",
+    ru: "сохранено вами, не проверено",
+  },
+  search_sourced: {
+    uk: "знайдено пошуком, ціну й наявність не перевірено",
+    pl: "znalezione wyszukiwarką, cena i dostępność niesprawdzone",
+    en: "found by search, price and stock not checked",
+    de: "per Suche gefunden, Preis und Verfügbarkeit nicht geprüft",
+    ru: "найдено поиском, цена и наличие не проверены",
+  },
+};
+
 export type AssistantLinkPolicy = {
   /** Adds URLs that became evidenced during the request (offers from the gift pipeline). */
   allow(urls: Iterable<string>): void;
   isAllowed(url: string): boolean;
+  /** Origin of an allowed (non-search) URL; null when the URL is not evidenced. */
+  originOf(url: string): AllowedLinkOrigin | null;
   /** Removes the user's people's names from a search query before it leaves the app in a link. */
   scrubQuery(query: string): string;
   readonly locale: string;
@@ -63,19 +97,34 @@ export function createAssistantLinkPolicy(input: {
     .map((part) => part.replace(/[^\p{L}\p{N}]/gu, ""))
     .filter((part) => part.length >= 3)
     .map((part) => (part.length >= 4 ? part.slice(0, -1) : part)))];
-  const allowed = new Set<string>();
-  const add = (raw: string) => {
+  const user = new Set<string>();
+  const saved = new Set<string>();
+  const sourced = new Set<string>();
+  const addTo = (target: Set<string>, raw: string) => {
     const url = normalizeEvidenceUrl(raw);
-    if (url) allowed.add(url);
+    if (url) target.add(url);
   };
-  for (const message of input.userMessages ?? []) for (const url of extractEvidenceUrls(message)) allowed.add(url);
-  for (const url of input.savedUrls ?? []) add(url);
-  for (const url of input.offerUrls ?? []) add(url);
+  // Same tokenizer as the rendered message, so "**https://shop/a**" typed by the user is the same URL.
+  for (const message of input.userMessages ?? []) {
+    for (const token of tokenizeMessageLinks(message.slice(0, 8_000))) if (token.type === "link") addTo(user, token.href);
+  }
+  for (const url of input.savedUrls ?? []) addTo(saved, url);
+  for (const url of input.offerUrls ?? []) addTo(sourced, url);
+  // Precedence: the most user-owned origin wins; none of them means "verified".
+  const originOf = (raw: string): AllowedLinkOrigin | null => {
+    const url = normalizeEvidenceUrl(raw);
+    if (!url) return null;
+    if (user.has(url)) return "user_provided";
+    if (saved.has(url)) return "saved_unverified";
+    if (sourced.has(url)) return "search_sourced";
+    return null;
+  };
   return {
     locale: input.locale,
     allow(urls) {
-      for (const url of urls) add(url);
+      for (const url of urls) addTo(sourced, url);
     },
+    originOf,
     scrubQuery(query) {
       if (!stems.length) return query;
       return query.split(/\s+/).filter((word) => {
@@ -84,9 +133,7 @@ export function createAssistantLinkPolicy(input: {
       }).join(" ");
     },
     isAllowed(raw) {
-      if (isGiftSearchUrl(raw)) return true;
-      const url = normalizeEvidenceUrl(raw);
-      return Boolean(url && allowed.has(url));
+      return isGiftSearchUrl(raw) || originOf(raw) !== null;
     },
   };
 }
@@ -141,10 +188,35 @@ export function queryFromUrlPath(href: string): string {
   return text ? cleanQuery(`${text} ${host}`) : "";
 }
 
+function searchWordFor(locale: string): string {
+  return SEARCH_LABEL[locale] ?? SEARCH_LABEL.en;
+}
+
+/**
+ * Saved and search-sourced links are links, but never presented as checked
+ * products: the note is part of the link label, so it is atomic (cannot be
+ * split by streaming) and idempotent (a label that already ends with it is kept).
+ */
+function withOriginNote(token: { href: string; raw: string; markdownLabel: string | null }, origin: "saved_unverified" | "search_sourced", locale: string): string {
+  const note = ORIGIN_NOTE[origin][locale] ?? ORIGIN_NOTE[origin].en;
+  const suffix = ` · ${note}`;
+  const base = token.markdownLabel ? cleanLabel(token.markdownLabel) : hostLabel(token.href);
+  if (base.endsWith(suffix)) return token.raw;
+  return `[${base}${suffix}](${token.href})`;
+}
+
+function cleanLabel(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+}
+
+function hostLabel(href: string): string {
+  try { return new URL(href).hostname.replace(/^www\./, ""); } catch { return "link"; }
+}
+
 function replacementFor(token: { href: string; markdownLabel: string | null }, policy: AssistantLinkPolicy): string {
   const label = token.markdownLabel && !looksLikeUrlOrDomain(token.markdownLabel) ? cleanQuery(token.markdownLabel) : "";
   const query = cleanQuery(policy.scrubQuery(label || queryFromUrlPath(token.href)));
-  const searchWord = SEARCH_LABEL[policy.locale] ?? SEARCH_LABEL.en;
+  const searchWord = searchWordFor(policy.locale);
   if (!query) {
     // Nothing to search for: keep the shop name as plain text, never as a link.
     let host = "";
@@ -167,9 +239,19 @@ export function guardAssistantLinks(text: string, policy: AssistantLinkPolicy): 
       out += token.text;
       continue;
     }
-    if (policy.isAllowed(token.href)) {
+    if (isGiftSearchUrl(token.href)) {
+      // A search link stays a search link, rebuilt so it can never carry a private name or extra parameters.
+      const query = cleanQuery(policy.scrubQuery(new URL(token.href).searchParams.get("q") ?? ""));
+      const canonical = query ? buildGiftSearchUrl(query) : null;
+      if (canonical && token.raw === `[${searchWordFor(policy.locale)}: ${query}](${canonical})`) { kept += 1; out += token.raw; continue; }
+      replaced += 1;
+      out += canonical ? `[${searchWordFor(policy.locale)}: ${query}](${canonical})` : "";
+      continue;
+    }
+    const origin = policy.originOf(token.href);
+    if (origin) {
       kept += 1;
-      out += token.raw;
+      out += origin === "user_provided" ? token.raw : withOriginNote(token, origin, policy.locale);
       continue;
     }
     replaced += 1;

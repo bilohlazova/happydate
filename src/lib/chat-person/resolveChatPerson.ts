@@ -54,37 +54,49 @@ function isCyrillic(value: string): boolean {
 
 function ukrainianFirstNameForms(firstName: string): string[] {
   const name = normalize(firstName);
-  if (!name || !isCyrillic(name)) return [];
-
+  if (!name) return [];
   const forms = new Set<string>();
 
-  if (name.endsWith("ія")) {
-    const stem = name.slice(0, -2);
-    forms.add(`${stem}ії`);
-    forms.add(`${stem}ією`);
-    forms.add(`${stem}іє`);
-    forms.add(`${stem}ію`);
-  } else if (name.endsWith("ій")) {
-    const stem = name.slice(0, -1);
-    forms.add(`${stem}я`);
-    forms.add(`${stem}ю`);
-    forms.add(`${stem}єм`);
-  } else if (name.endsWith("я")) {
-    const stem = name.slice(0, -1);
-    forms.add(`${stem}і`);
-    forms.add(`${stem}ю`);
-    forms.add(`${stem}ею`);
-  } else if (name.endsWith("а")) {
-    const stem = name.slice(0, -1);
-    forms.add(`${stem}и`);
-    forms.add(`${stem}і`);
-    forms.add(`${stem}ою`);
-    forms.add(`${stem}о`);
-    forms.add(`${stem}у`);
+  if (isCyrillic(name)) {
+    // Ukrainian and Russian case forms.
+    if (name.endsWith("ія")) {
+      const stem = name.slice(0, -2);
+      for (const ending of ["ії", "ією", "іє", "ію", "ии", "ией", "ие", "ию"]) forms.add(`${stem}${ending}`);
+    } else if (name.endsWith("ій")) {
+      const stem = name.slice(0, -1);
+      for (const ending of ["я", "ю", "єм", "ем"]) forms.add(`${stem}${ending}`);
+    } else if (name.endsWith("я")) {
+      const stem = name.slice(0, -1);
+      for (const ending of ["і", "ю", "ею", "е", "ей", "и"]) forms.add(`${stem}${ending}`);
+    } else if (name.endsWith("а")) {
+      const stem = name.slice(0, -1);
+      for (const ending of ["и", "і", "ою", "о", "у", "ы", "е", "ой"]) forms.add(`${stem}${ending}`);
+    } else if (name.endsWith("о")) {
+      // Петро → Петра, Петру, Петрові, Петром
+      const stem = name.slice(0, -1);
+      for (const ending of ["а", "у", "ові", "ом"]) forms.add(`${stem}${ending}`);
+    } else if (name.endsWith("ь")) {
+      // Игорь → Игоря, Игорю, Игорем
+      const stem = name.slice(0, -1);
+      for (const ending of ["я", "ю", "ем", "і", "еві"]) forms.add(`${stem}${ending}`);
+    } else if (/[бвгґджзклмнпрстфхцчшщ]$/u.test(name)) {
+      // Олег → Олега, Олегу, Олегові, Олегом; Ігор → Ігоря, Ігорю, Ігорем
+      for (const ending of ["а", "у", "ові", "ом", "е", "я", "ю", "ем", "еві"]) forms.add(`${name}${ending}`);
+    }
+  } else if (/^[\p{Script=Latin}]+$/u.test(name)) {
+    // Polish (and German genitive -s): Anna → Anny, Annie, Annę, Anną; Kasia → Kasi; Piotr → Piotra, Piotrowi.
+    forms.add(`${name}s`);
+    if (name.endsWith("a")) {
+      const stem = name.slice(0, -1);
+      for (const ending of ["y", "i", "ie", "ę", "ą", "o", "e"]) forms.add(`${stem}${ending}`);
+      if (stem.endsWith("i")) forms.add(stem);
+    } else if (/[bcdfghjklłmnprstwzż]$/u.test(name)) {
+      for (const ending of ["a", "owi", "em", "ie", "u"]) forms.add(`${name}${ending}`);
+    }
   }
 
   forms.delete(name);
-  return [...forms];
+  return [...forms].filter((form) => form.length >= 3);
 }
 
 function ukrainianSurnameForms(lastName: string): string[] {

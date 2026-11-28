@@ -297,7 +297,7 @@ test("Scenario E: a birthday budget is not silently reused for Christmas; stale 
   assert.deepEqual(buildGiftBudgetMemory({ turns: [{ userMessage: "для Анни 200 PLN, для Петра 500 PLN", createdAt: "2026-11-27T00:00:00Z" }], currentOccasion: null, now: NOW }), []);
 });
 
-function fakeClient(rowsByTable, calls) {
+function fakeClient(rowsByTable, calls, failImatch = false) {
   return {
     from(table) {
       const filters = [];
@@ -305,10 +305,18 @@ function fakeClient(rowsByTable, calls) {
         select() { return builder; },
         eq(column, value) { filters.push(["eq", column, value]); return builder; },
         is(column, value) { filters.push(["is", column, value]); return builder; },
+        filter(column, op, value) {
+          if (failImatch) { builder.failed = true; return builder; }
+          filters.push([op, column, value]); return builder;
+        },
         order() { return builder; },
-        limit() {
-          calls.push({ table, filters: [...filters] });
-          const rows = (rowsByTable[table] ?? []).filter((row) => filters.every(([op, column, value]) => (op === "eq" ? row[column] === value : row[column] === value)));
+        limit(count) {
+          calls.push({ table, filters: [...filters], count });
+          if (builder.failed) return Promise.resolve({ data: null, error: { message: "operator imatch rejected" } });
+          const rows = (rowsByTable[table] ?? [])
+            .filter((row) => filters.every(([op, column, value]) => op === "imatch" ? new RegExp(value, "iu").test(row[column]) : row[column] === value))
+            .sort((a, b) => b.created_at.localeCompare(a.created_at))
+            .slice(0, count);
           return Promise.resolve({ data: rows, error: null });
         },
       };

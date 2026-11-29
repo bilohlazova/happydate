@@ -62,28 +62,57 @@ export function mapStoredGiftBudgetRow(row: Record<string, unknown>): StoredGift
   };
 }
 
-/** Active budgets, "forget" tombstones and superseded chat rows (dedupe only) for one person; [] on any failure. */
+/** Table not deployed (migration absent or rolled back): no tombstone can exist, so read-time budgets are safe. */
+const MISSING_TABLE_CODES = new Set(["42P01", "PGRST205", "PGRST200"]);
+
+export type StoredGiftBudgetRead =
+  | { status: "ok"; records: StoredGiftBudgetRecord[] }
+  | { status: "missing"; records: [] }
+  | { status: "error"; records: [] };
+
+/**
+ * Active budgets, "forget" tombstones and superseded chat rows (dedupe only) for
+ * one person. "missing" = the table does not exist; "error" = it may exist but
+ * could not be read, so a tombstone may be hidden: callers must fail closed.
+ */
+export async function readStoredGiftBudgets(input: {
+  client: SupabaseClient;
+  userId: string;
+  personId: string;
+  /** "tombstones": with the flag off only "forget" rows are read (deny list). */
+  mode?: "all" | "tombstones";
+}): Promise<StoredGiftBudgetRead> {
+  try {
+    const statuses = input.mode === "tombstones" ? ["cleared"] : ["active", "cleared", "superseded"];
+    const { data, error } = await input.client.from("happy_gift_budgets")
+      .select("id,status,amount_min,amount_max,currency,occasion,event_id,occurrence_date,valid_until,source_type,source_turn_id,person_attribution,stated_at")
+      .eq("user_id", input.userId)
+      .eq("person_id", input.personId)
+      .in("status", statuses)
+      .order("stated_at", { ascending: false })
+      .limit(STORED_LIMIT);
+    if (error) {
+      const code = typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : "";
+      if (MISSING_TABLE_CODES.has(code)) return { status: "missing", records: [] };
+      throw error;
+    }
+    const records = ((data ?? []) as Array<Record<string, unknown>>)
+      .map(mapStoredGiftBudgetRow)
+      .filter((record): record is StoredGiftBudgetRecord => record !== null);
+    return { status: "ok", records };
+  } catch {
+    logOperationalWarning("assistant-chat", "gift-budget-store-read-failed");
+    return { status: "error", records: [] };
+  }
+}
+
+/** Active budgets, tombstones and superseded chat rows; [] when unavailable. */
 export async function loadStoredGiftBudgets(input: {
   client: SupabaseClient;
   userId: string;
   personId: string;
 }): Promise<StoredGiftBudgetRecord[]> {
-  try {
-    const { data, error } = await input.client.from("happy_gift_budgets")
-      .select("id,status,amount_min,amount_max,currency,occasion,event_id,occurrence_date,valid_until,source_type,source_turn_id,person_attribution,stated_at")
-      .eq("user_id", input.userId)
-      .eq("person_id", input.personId)
-      .in("status", ["active", "cleared", "superseded"])
-      .order("stated_at", { ascending: false })
-      .limit(STORED_LIMIT);
-    if (error) throw error;
-    return ((data ?? []) as Array<Record<string, unknown>>)
-      .map(mapStoredGiftBudgetRow)
-      .filter((record): record is StoredGiftBudgetRecord => record !== null);
-  } catch {
-    logOperationalWarning("assistant-chat", "gift-budget-store-read-skipped");
-    return [];
-  }
+  return (await readStoredGiftBudgets(input)).records;
 }
 
 export type RecordGiftBudgetInput = {

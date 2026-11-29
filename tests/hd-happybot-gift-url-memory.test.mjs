@@ -297,9 +297,21 @@ test("Scenario E: a birthday budget is not silently reused for Christmas; stale 
   assert.deepEqual(buildGiftBudgetMemory({ turns: [{ userMessage: "для Анни 200 PLN, для Петра 500 PLN", createdAt: "2026-11-27T00:00:00Z" }], currentOccasion: null, now: NOW }), []);
 });
 
+// HD-MEM-002: these environments have no happy_gift_budgets table (migration not
+// deployed), which PostgREST reports as PGRST205; the loader then uses read-time budgets.
+function missingBudgetTable() {
+  const builder = {
+    select() { return builder; }, eq() { return builder; }, in() { return builder; },
+    order() { return builder; }, limit() { return builder; },
+    then(resolve) { resolve({ data: null, error: { code: "PGRST205", message: "relation not found" } }); },
+  };
+  return builder;
+}
+
 function fakeClient(rowsByTable, calls, failImatch = false) {
   return {
     from(table) {
+      if (table === "happy_gift_budgets") return missingBudgetTable();
       const filters = [];
       const builder = {
         select() { return builder; },

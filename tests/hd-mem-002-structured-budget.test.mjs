@@ -15,6 +15,7 @@ import {
 } from "../src/lib/assistant/giftBudgetMemory.ts";
 import { withServerPersonResolution } from "../src/lib/assistant/serverPersonResolution.ts";
 import { decidePageGiftBudget } from "../src/lib/gifts/pageGiftBudget.ts";
+import { normalizeGiftBudgetUsed } from "../src/lib/gifts/giftRecommendationClient.ts";
 
 const { mapStoredGiftBudgetRow, isGiftBudgetStoreEnabled, recordGiftBudget, loadStoredGiftBudgets } = await import("../src/lib/assistant/giftBudgetStore.server.ts");
 const { loadPersonGiftBudgetMemory } = await import("../src/lib/assistant/giftBudgetMemory.server.ts");
@@ -45,7 +46,7 @@ const stored = (overrides = {}) => ({
 });
 
 /** In-memory stand-in for the RLS client: owner filters are enforced like RLS + .eq(). */
-function fakeClient({ turns = [], budgets = [], rpcError = null, readError = false } = {}, log = []) {
+function fakeClient({ turns = [], budgets = [], rpcError = null, readError = false, budgetsMissing = false } = {}, log = []) {
   const table = (name) => {
     const filters = [];
     let limitN = Infinity;
@@ -57,7 +58,8 @@ function fakeClient({ turns = [], budgets = [], rpcError = null, readError = fal
       order() { return api; },
       limit(n) { limitN = n; return api; },
       then(resolve) {
-        if (readError && name === "happy_gift_budgets") return resolve({ data: null, error: { message: "x" } });
+        if (readError && name === "happy_gift_budgets") return resolve({ data: null, error: { code: "57014", message: "canceling statement" } });
+        if (budgetsMissing && name === "happy_gift_budgets") return resolve({ data: null, error: { code: "PGRST205", message: "not found" } });
         const source = name === "happy_gift_budgets" ? budgets : name === "happy_chat_turns" ? turns : [];
         resolve({ data: source.filter((row) => filters.every((f) => f(row))).slice(0, limitN), error: null });
       },
@@ -386,4 +388,83 @@ test("D. explicit scopes keep their server-verified person", () => {
   const out = withServerPersonResolution(request({ message: "що подарувати Петру?", context: { activePerson: people[0], personResolutionStatus: "resolved" } }), "person");
   assert.equal(out.request.context.activePerson.id, "p-anna");
   assert.equal(out.attribution, "explicit_scope");
+});
+
+// ── Workstream C: feature flag / deployment matrix ────────────────────────────
+
+const U = "u1";
+const chatTurn = { id: TURN, user_id: U, person_id: P1, user_message: "бюджет 200 PLN", created_at: "2026-11-20T10:00:00Z" };
+const pageRow = { id: "pg", user_id: U, person_id: P1, status: "active", amount_max: 300, currency: "PLN", occasion: null, source_type: "gift_page", person_attribution: "explicit_scope", stated_at: "2026-11-22T10:00:00Z" };
+const tombRow = { id: "tb", user_id: U, person_id: P1, status: "cleared", amount_max: null, currency: null, occasion: null, source_type: "chat_message", source_turn_id: "t-forget", person_attribution: "named_in_message", stated_at: "2026-11-25T10:00:00Z" };
+const memoryFor = (client, includeStored) => loadPersonGiftBudgetMemory({ client, userId: U, personId: P1, currentOccasion: null, includeStored, now: NOW });
+const amounts = (memory) => memory.entries.map((entry) => entry.amount);
+
+test("flag matrix 1: OFF + table missing → read-time chat budgets (release-candidate behaviour)", async () => {
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgetsMissing: true }), false)), [200]);
+});
+
+test("flag matrix 2: OFF + table exists → stored budgets unused, but tombstones still block old chat text", async () => {
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets: [pageRow] }), false)), [200], "page budget not used while OFF");
+  const cleared = await memoryFor(fakeClient({ turns: [chatTurn], budgets: [pageRow, tombRow] }), false);
+  assert.deepEqual(amounts(cleared), [], "a cleared budget never comes back through the legacy fallback");
+  assert.equal(cleared.clearedAt, tombRow.stated_at);
+});
+
+test("flag matrix 3: ON + table exists → newest across sources; tombstone wins", async () => {
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets: [pageRow] }), true)), [300]);
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets: [pageRow, tombRow] }), true)), []);
+});
+
+test("flag matrix 4: ON + table missing → read-time budgets; writes fail closed (null)", async () => {
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgetsMissing: true }), true)), [200]);
+  const write = await recordGiftBudget({ client: fakeClient({ rpcError: { code: "PGRST202", message: "function not found" } }), personId: P1, statement: { amount: 10, minAmount: null, currency: "PLN", occasion: null }, occasion: null, eventId: null, occurrenceDate: null, statedAt: NOW.toISOString(), attribution: "explicit_scope", source: "gift_page", sourceRequestId: TURN });
+  assert.equal(write, null);
+});
+
+test("flag matrix 5: flag flips after a write (ON→OFF→ON) never resurrects a cleared budget", async () => {
+  const budgets = [pageRow, tombRow];
+  for (const flag of [true, false, true]) {
+    assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets }), flag)), [], `flag=${flag}`);
+  }
+  const later = { ...pageRow, id: "pg2", amount_max: 150, stated_at: "2026-11-27T10:00:00Z" };
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets: [...budgets, later] }), true)), [150], "a newer page budget after the tombstone is used with the flag ON");
+  assert.deepEqual(amounts(await memoryFor(fakeClient({ turns: [chatTurn], budgets: [...budgets, later] }), false)), [], "and stays unused (not resurrected from chat) with the flag OFF");
+});
+
+test("flag matrix 6: the table exists but cannot be read → no budget at all (a tombstone may be hidden)", async () => {
+  for (const flag of [true, false]) {
+    const memory = await memoryFor(fakeClient({ turns: [chatTurn], readError: true }), flag);
+    assert.deepEqual(memory, { entries: [], clearedAt: null }, `flag=${flag}`);
+  }
+});
+
+test("flag matrix 7: partial rollback is guarded against tombstone loss", async () => {
+  const sql = await readFile(new URL("../docs/proposals/hd-mem-002-rollback.sql", import.meta.url), "utf8");
+  assert.match(sql, /status = 'cleared'/);
+  assert.match(sql, /hd_mem_002\.accept_tombstone_loss/);
+  assert.match(sql, /raise exception/);
+});
+
+test("flag matrix 8: old client + new backend, new client + old backend", () => {
+  // Old client: always sent the 150 PLN default and no answer id → not a budget, nothing recorded.
+  assert.deepEqual(decidePageGiftBudget({ requestedBudget: { amount: 150, currency: "PLN" }, answeredBudget: null, remembered: null, rememberedEntry: null }), { budget: null, used: null, record: null });
+  // New client against an old backend: no budgetUsed in the response → nothing shown, no crash.
+  assert.equal(normalizeGiftBudgetUsed(undefined), null);
+  assert.equal(normalizeGiftBudgetUsed({ amount: 150, currency: "PLN", origin: "default" }), null);
+  assert.deepEqual(normalizeGiftBudgetUsed({ amount: 150, currency: "PLN", origin: "remembered", statedOn: "2026-11-20" }), { amount: 150, currency: "PLN", origin: "remembered", statedOn: "2026-11-20" });
+});
+
+test("PO decision 1.2: an unbound budget older than 90 days is kept and re-confirmed, never dropped", () => {
+  const old = stored({ occasion: null, statedAt: "2026-07-01T10:00:00Z" });
+  const entries = buildGiftBudgetMemory({ turns: [], stored: [old], currentOccasion: null, now: NOW });
+  assert.equal(entries.length, 1, "kept");
+  assert.equal(entries[0].applicability, "stale", "asks once");
+  assert.equal(applicableGiftBudget(entries), null, "not applied silently");
+  const fresh = buildGiftBudgetMemory({ turns: [], stored: [stored({ occasion: null, statedAt: "2026-09-15T10:00:00Z" })], currentOccasion: null, now: NOW });
+  assert.equal(fresh[0].applicability, "applies", "75 days: still applies");
+  // An occurrence budget never carries over to the next occurrence; it stays as context with a question.
+  const past = stored({ eventId: EV, occurrenceDate: "2026-03-04", validUntil: "2026-03-18" });
+  const next = buildGiftBudgetMemory({ turns: [], stored: [past], currentOccasion: "birthday", currentEventId: EV, currentOccurrenceDate: "2027-03-04", now: NOW });
+  assert.equal(next[0].applicability, "other_occasion");
+  assert.match(formatGiftBudgetContext({ personName: "S", entries: next, currentOccasion: "birthday" }), /may ask whether the user wants the same budget/);
 });

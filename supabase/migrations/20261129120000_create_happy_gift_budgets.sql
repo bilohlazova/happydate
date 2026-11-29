@@ -36,6 +36,8 @@ as $$
   end
 $$;
 
+revoke all on function public.happy_gift_budget_scope_key(uuid, date, text) from public, anon, authenticated, service_role;
+
 create table public.happy_gift_budgets (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
@@ -158,18 +160,21 @@ begin
     raise exception 'source turn not found' using errcode = 'P0002';
   end if;
 
-  -- Idempotent retry: the same source never creates a second row.
+  v_scope := public.happy_gift_budget_scope_key(p_event_id, p_occurrence_date, p_occasion);
+
+  -- Serialize retries of the same source first, then writers of this (user, person, scope);
+  -- the unique indexes are the backstop. The idempotency check runs only after both
+  -- locks, so a concurrent retry sees the first call's committed row (READ COMMITTED).
+  perform pg_advisory_xact_lock(hashtextextended('hd-mem-002-source|' || coalesce(p_source_turn_id::text, v_user_id::text || '|' || p_source_request_id::text), 0));
+  perform pg_advisory_xact_lock(hashtextextended(v_user_id::text || '|' || p_person_id::text || '|' || v_scope, 0));
+
+  -- Idempotent retry: the same source never creates a second row and never replaces the first.
   select id into v_existing from public.happy_gift_budgets
   where (p_source_turn_id is not null and source_turn_id = p_source_turn_id)
      or (p_source_request_id is not null and user_id = v_user_id and source_request_id = p_source_request_id);
   if v_existing is not null then
     return v_existing;
   end if;
-
-  v_scope := public.happy_gift_budget_scope_key(p_event_id, p_occurrence_date, p_occasion);
-
-  -- Serialize writers for this (user, person, scope); the partial unique index is the backstop.
-  perform pg_advisory_xact_lock(hashtextextended(v_user_id::text || '|' || p_person_id::text || '|' || v_scope, 0));
 
   -- A statement older than the current active/cleared row (late retry, clock skew)
   -- changes nothing and is not stored.

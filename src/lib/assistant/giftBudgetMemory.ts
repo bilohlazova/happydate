@@ -92,9 +92,17 @@ export type GiftBudgetEntry = BudgetStatement & {
   storedId?: string | null;
 };
 
-/** A budget for the same occasion is trusted this long; an occasion-less one for less. */
-export const BUDGET_SAME_OCCASION_MAX_AGE_DAYS = 180;
-export const BUDGET_GENERAL_MAX_AGE_DAYS = 90;
+/**
+ * Product decision (Phase 1.3, 1.2): a budget that is not bound to one event
+ * occurrence is kept until the user updates or deletes it; after 90 days the bot
+ * asks once whether it still applies (stale = confirm, never delete). Event
+ * occurrence budgets follow valid_until instead and never carry over to the next
+ * occurrence (other_occasion: historical context, with a question).
+ */
+export const BUDGET_RECONFIRM_AFTER_DAYS = 90;
+/** @deprecated kept for imports; both equal the single re-confirmation threshold. */
+export const BUDGET_SAME_OCCASION_MAX_AGE_DAYS = BUDGET_RECONFIRM_AFTER_DAYS;
+export const BUDGET_GENERAL_MAX_AGE_DAYS = BUDGET_RECONFIRM_AFTER_DAYS;
 const MAX_SOURCE_TURNS = 300;
 const MAX_AMOUNT = 1_000_000;
 
@@ -275,8 +283,7 @@ function applicabilityOf(
   if (entry.validUntil) {
     if (entry.validUntil < scope.today) return "stale";
   } else {
-    const maxAge = entry.occasion ? BUDGET_SAME_OCCASION_MAX_AGE_DAYS : BUDGET_GENERAL_MAX_AGE_DAYS;
-    if (ageDays > maxAge) return "stale";
+    if (ageDays > BUDGET_RECONFIRM_AFTER_DAYS) return "stale";
   }
   // The person was only inherited from an earlier message: ask before using it.
   if (entry.attribution === "follow_up") return "confirm_person";
@@ -435,7 +442,7 @@ const RULE: Record<BudgetApplicability, string> = {
   confirm_occasion: "Stated for a different or unspecified occasion: ask in one short question whether it also applies now; do not apply it silently.",
   confirm_person: "The message did not name the person; it was tied to them only from earlier messages. Ask in one short question whether this budget is for them before using it.",
   other_occasion: "Belongs to a different occasion: do not use it for this request; you may ask whether the user wants the same budget.",
-  stale: "Stated long ago: confirm it is still current before using it.",
+  stale: "Stated more than 90 days ago (or its event has passed): it is still the user's last stated budget, so ask once whether it still applies before using it.",
 };
 
 function amountText(entry: BudgetStatement): string {

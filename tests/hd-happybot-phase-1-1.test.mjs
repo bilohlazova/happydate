@@ -37,10 +37,22 @@ const NOW = new Date("2026-11-28T12:00:00Z");
 const hrefs = (text) => parseMessageLinks(text).filter((segment) => segment.type === "link").map((segment) => segment.href);
 const minutes = (n) => new Date(Date.parse("2026-01-01T00:00:00Z") + n * 60_000).toISOString();
 
+// HD-MEM-002: these environments have no happy_gift_budgets table (migration not
+// deployed), which PostgREST reports as PGRST205; the loader then uses read-time budgets.
+function missingBudgetTable() {
+  const builder = {
+    select() { return builder; }, eq() { return builder; }, in() { return builder; },
+    order() { return builder; }, limit() { return builder; },
+    then(resolve) { resolve({ data: null, error: { code: "PGRST205", message: "relation not found" } }); },
+  };
+  return builder;
+}
+
 function storage(rowsByTable, { failPrefilter = false, calls = [] } = {}) {
   return {
     calls,
     from(table) {
+      if (table === "happy_gift_budgets") return missingBudgetTable();
       const filters = [];
       let failed = false;
       const builder = {

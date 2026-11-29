@@ -22,6 +22,7 @@ import { savePersonGiftLinkOnce } from "@/lib/gifts/gift.loaders";
 import { historySegmentFor, mergeHydratedHistory } from "@/lib/happybot/chatHistory";
 import { loadSegmentHistory } from "@/lib/happybot/chatHistoryClient";
 import { supabase } from "@/lib/supabaseClient";
+import { MEMORY_GENERATION_HEADER, memoryGenerationFor, rememberMemoryGeneration } from "@/lib/happybot/memoryGenerationClient";
 import { isSupportedLocale } from "@/i18n/config";
 import { formatFriendlyFirstName } from "@/i18n/friendlyName";
 
@@ -225,7 +226,7 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
     historyAbortRef.current = controller;
     const timeout = setTimeout(() => controller.abort(), 6_000);
     setHistoryStatus("loading");
-    loadSegmentHistory({ ownerId: owner, segment, signal: controller.signal })
+    loadSegmentHistory({ ownerId: owner, segment, signal: controller.signal, locale: localeRef.current })
       .then((history) => {
         if (!mountedRef.current || controller.signal.aborted || ownerIdRef.current !== owner) return;
         if (history.length) setMessages((current) => mergeHydratedHistory(history, current));
@@ -489,6 +490,8 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
           message: content,
           locale,
           conversation,
+          // HD-PRIV-001: generation this conversation was built in (server drops stale context).
+          memoryGeneration: memoryGenerationFor(ownerAtStart),
           scope,
           context: {
             userName: homeContext.isAuthenticated ? homeContext.userName : null,
@@ -519,6 +522,7 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
         throw Object.assign(new Error("assistant unavailable"), availability);
       }
 
+      rememberMemoryGeneration(ownerAtStart, response.headers.get(MEMORY_GENERATION_HEADER));
       if (!isCurrent()) return;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -566,7 +570,9 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
                 ? "daily_ai_budget_exceeded"
                 : failure.code === "ai_not_configured"
                   ? "ai_not_configured"
-                  : retryAfter ? "rate_limited" : "request_failed",
+                  : failure.code === "memory_unavailable"
+                    ? "memory_unavailable"
+                    : retryAfter ? "rate_limited" : "request_failed",
               retryAt: retryAfter ? Date.now() + retryAfter * 1_000 : undefined,
             }
           : message,
@@ -827,6 +833,7 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
             rateLimitLabel={t("conversation.rateLimited")}
             dailyBudgetLabel={t("conversation.dailyBudget")}
             notConfiguredLabel={t("conversation.notConfigured")}
+            memoryUnavailableLabel={t("conversation.memoryUnavailable")}
             retryInLabel={(seconds) => t("conversation.retryIn", { seconds })}
             now={rateLimitNow || Date.now()}
             happyLearning={happyLearning}

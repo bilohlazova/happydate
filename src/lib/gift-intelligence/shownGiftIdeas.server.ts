@@ -33,8 +33,11 @@ export async function recordShownGiftIdeas(input: {
   source: "page" | "chat";
   occasion: string | null;
   ideas: readonly ShownGiftIdeaInput[];
+  /** HD-PRIV-001: chat-sourced rows carry the request's generation (checked at write time). */
+  memoryGeneration?: number | null;
 }): Promise<void> {
-  const rows = buildShownIdeaRows(input);
+  const generation = input.source === "chat" && typeof input.memoryGeneration === "number" ? input.memoryGeneration : null;
+  const rows = buildShownIdeaRows(input).map((row) => (generation === null ? row : { ...row, memory_generation: generation }));
   if (!rows.length) return;
   try {
     await adminClient().from("happy_shown_ideas").upsert(rows, { onConflict: "user_id,person_id,title_key", ignoreDuplicates: true });

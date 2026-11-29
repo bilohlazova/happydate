@@ -567,3 +567,25 @@ export async function deleteKnowledge(memoryId: string): Promise<void> {
 
   if (error) throw repositoryError("deleteKnowledge", error.message);
 }
+
+/**
+ * HD-PRIV-002: stored file references of one person's facts (images, audio), read
+ * through the caller's RLS client so only the caller's own rows are returned.
+ * Used by person deletion to remove exactly those files.
+ */
+export async function listPersonKnowledgeFileValues(
+  client: SupabaseClient,
+  input: { userId: string; personId: string },
+): Promise<{ images: string[]; audio: string[] }> {
+  const { data, error } = await client
+    .from("memories")
+    .select("images,audio_url")
+    .eq("user_id", input.userId)
+    .eq("person_id", input.personId);
+  if (error) throw repositoryError("listPersonKnowledgeFileValues", error.message);
+  const rows = (data ?? []) as Array<{ images?: unknown; audio_url?: unknown }>;
+  return {
+    images: rows.flatMap((row) => (Array.isArray(row.images) ? row.images.filter((value): value is string => typeof value === "string") : [])),
+    audio: rows.map((row) => (typeof row.audio_url === "string" ? row.audio_url : "")).filter(Boolean),
+  };
+}

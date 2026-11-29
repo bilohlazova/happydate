@@ -133,6 +133,8 @@ export async function saveGiftIdeas(
   occasion: string,
   locale: string,
   ideas: unknown,
+  /** HD-PRIV-001: generation read when the request started; a stale write is rejected. */
+  memoryGeneration: number | null = null,
 ): Promise<void> {
   await adminClient().from("ai_gift_cache").upsert(
     {
@@ -140,6 +142,8 @@ export async function saveGiftIdeas(
       occasion,
       locale,
       ideas,
+      // Omitted when unknown, so code deployed before the HD-PRIV migration still caches.
+      ...(typeof memoryGeneration === "number" ? { memory_generation: memoryGeneration } : {}),
       created_at: new Date().toISOString(),
       expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     },

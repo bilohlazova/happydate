@@ -20,6 +20,9 @@ import { classifyAssistantProviderError } from "@/lib/assistant/chatServer";
 import { readBoundedJson } from "@/lib/server/readBoundedJson";
 import { logOperationalError } from "@/lib/observability/safeLogger";
 import { aiExecutionFailureResponse } from "@/lib/assistant/aiExecutionError";
+import { createAssistantRlsClient } from "@/lib/assistant/chatIdentity";
+import { resolvePageGiftBudget } from "@/lib/gifts/pageGiftBudget.server";
+import { readMemoryGeneration } from "@/lib/assistant/memoryGeneration";
 
 // Explicit so the limit is validated by the Vercel build, not inferred from plan defaults.
 export const maxDuration = 300;
@@ -42,6 +45,8 @@ type GiftRequestBody = {
   } | null;
   discoveryAnswers?: unknown;
   skippedDiscoveryQuestions?: unknown;
+  /** Client-generated id of the budget answer, so a retried request stores it once (HD-MEM-002). */
+  budgetAnswerId?: unknown;
 };
 
 /* ================= ENV ================= */
@@ -102,8 +107,26 @@ export async function POST(req: Request) {
 
     const { person, knowledge, outcomeLearningEnabled, confirmedGiftOutcomes } =
       await loadGiftIntelligenceSource(ownedPerson);
+    // HD-MEM-002: the budget is server-decided. A budget counts only if the user
+    // answered it now (and it is stored for HappyBot) or stated it earlier for
+    // this person and occasion; the page's old default amount is never a budget.
+    const rls = createAssistantRlsClient(req);
+    // HD-PRIV-001: read before generating, so a conversation erasure that lands
+    // while the ideas are generated rejects the cache write (no resurrection).
+    const memoryGeneration = rls ? await readMemoryGeneration(rls.client, ownedPerson.userId) : null;
+    const pageBudget = await resolvePageGiftBudget({
+      rls,
+      userId: ownedPerson.userId,
+      personId: ownedPerson.id,
+      occasion,
+      event: body.event ?? null,
+      requestedBudget: body.budget ?? null,
+      answeredBudget: discoveryRequest.answers.budget ?? null,
+      budgetAnswerId: body.budgetAnswerId,
+    });
     const usesOutcomeLearning = outcomeLearningEnabled && confirmedGiftOutcomes.length > 0;
-    const cached = hasDiscoverySessionInput || usesOutcomeLearning
+    // The idea cache is keyed without a budget, so it is used only when no budget applies.
+    const cached = hasDiscoverySessionInput || usesOutcomeLearning || pageBudget.budget
       ? null
       : await getCachedGiftIdeas(ownedPerson, occasion, locale);
 
@@ -111,6 +134,7 @@ export async function POST(req: Request) {
       return json({
         ideas: cached,
         cached: true,
+        budgetUsed: null,
       });
     }
 
@@ -122,17 +146,18 @@ export async function POST(req: Request) {
       locale,
       occasion,
       event: body.event,
-      budget: body.budget,
+      budget: pageBudget.budget,
       discoveryRequest,
       surface: "page",
+      memoryGeneration,
       signal: AbortSignal.timeout(GIFT_AI_TIMEOUT_MS),
     });
     const legacyIdeas = result.ideas;
 
     /* ================= SAVE CACHE ================= */
 
-    if (!hasDiscoverySessionInput) {
-      await saveGiftIdeas(ownedPerson, occasion, locale, legacyIdeas);
+    if (!hasDiscoverySessionInput && !pageBudget.budget) {
+      await saveGiftIdeas(ownedPerson, occasion, locale, legacyIdeas, memoryGeneration);
     }
 
     /* ================= RETURN ================= */
@@ -144,6 +169,7 @@ export async function POST(req: Request) {
       discovery: result.discovery,
       memoryCandidates: result.memoryCandidates,
       diagnostics: result.diagnostics,
+      budgetUsed: pageBudget.used,
       cached: false,
     });
   } catch (error) {

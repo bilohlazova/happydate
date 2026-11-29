@@ -46,3 +46,15 @@ export function getMissingAssistantConfiguration(
   return missing;
 }
 import { parseDailyAiBudgetUsd } from "./aiBudget.ts";
+
+/**
+ * HD-PREVIEW-001: whether the server can read and store a signed-in user's
+ * HappyBot memory (context loaders and chat persistence use the service role).
+ * Without it an authenticated chat must not fall back to a context-less,
+ * unsaved "guest" reply that looks like a normal one.
+ */
+export function isAssistantPersistenceConfigured(
+  environment: Partial<Record<"NEXT_PUBLIC_SUPABASE_URL" | "SUPABASE_SERVICE_ROLE_KEY", string | undefined>> = process.env as Partial<Record<"NEXT_PUBLIC_SUPABASE_URL" | "SUPABASE_SERVICE_ROLE_KEY", string | undefined>>,
+): boolean {
+  return isConfigured(environment.NEXT_PUBLIC_SUPABASE_URL) && isConfigured(environment.SUPABASE_SERVICE_ROLE_KEY);
+}

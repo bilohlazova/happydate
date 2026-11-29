@@ -45,6 +45,7 @@ import type {
 } from "@/lib/repositories/person.types";
 import {
   deletePerson,
+  retryPendingPersonFileCleanup,
   updatePerson,
 } from "@/lib/repositories/personRepository";
 import { MobileUI } from "@/lib/theme/mobile";
@@ -88,6 +89,11 @@ export function PeoplePageContent({
     DEFAULT_PEOPLE_FILTERS
   );
   const [actionPerson, setActionPerson] = useState<PersonRow | null>(null);
+
+  // HD-PRIV-002b: finish removing files of people deleted earlier (bounded, idempotent).
+  useEffect(() => {
+    void retryPendingPersonFileCleanup().catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     function updateCompactChrome() {

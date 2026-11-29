@@ -24,6 +24,8 @@ export async function queueKnowledgeCandidate(input: {
   /** The user's own message(s) that contain `content`. */
   sourceText: string;
   source: KnowledgeCandidateSource;
+  /** HD-PRIV-001: generation the conversation was read in (chat/summary origins only). */
+  memoryGeneration?: number | null;
 }): Promise<MemoryProposalResult> {
   return createMemoryProposalFromCandidate({
     userId: input.userId,
@@ -32,5 +34,8 @@ export async function queueKnowledgeCandidate(input: {
       : { type: "person", userId: input.userId, personId: input.personId },
     currentUserMessage: input.sourceText,
     candidate: { kind: input.kind ?? "general_person_knowledge", content: input.content },
+    // The origin is recorded so erasing conversations also erases what came from them.
+    origin: input.source,
+    memoryGeneration: input.memoryGeneration ?? null,
   });
 }

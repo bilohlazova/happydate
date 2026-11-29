@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "targetBehaviorVersion": "assistant-2026-11-22.3",
+  "targetBehaviorVersion": "assistant-2026-11-28.1",
   "scenarios": [
     {
       "id": "known-memory-before-question",

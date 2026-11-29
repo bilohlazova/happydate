@@ -22,7 +22,7 @@ test("CI keeps strict audit mandatory and orders web checks within an independen
   const source = await workflow();
   const web = source.split("  web-quality:")[1].split("  database-security:")[0];
   assert.match(source, /dependency-security:[\s\S]*npm audit --audit-level=low/);
-  assert.match(source, /needs: \[dependency-security, web-quality, database-security, redis-session-security, android-debug, ios-simulator\]/);
+  assert.match(source, /needs: \[dependency-security, web-quality, database-security, database-api, redis-session-security, android-debug, ios-simulator\]/);
   const commands = [
     "npm ci",
     "npm run verify",

@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 const workflow=readFileSync(new URL('../.github/workflows/quality.yml',import.meta.url),'utf8');
 const marker="          node - <<'JS'\n";
 const body=workflow.split(marker)[1]?.split('\n          JS')[0].split('\n').map(l=>l.slice(10)).join('\n');
-const names=['dependency-security','web-quality','database-security','redis-session-security','android-debug','ios-simulator'];
+const names=['dependency-security','web-quality','database-security','database-api','redis-session-security','android-debug','ios-simulator'];
 const passed=()=>Object.fromEntries(names.map(n=>[n,{result:'success'}]));
 const check=jobs=>spawnSync(process.execPath,['-'],{input:body,env:{RESULTS:JSON.stringify(jobs)},encoding:'utf8'});
 test('release aggregate requires success from every security and diagnostic job',()=>{

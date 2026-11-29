@@ -1,7 +1,7 @@
 import { logHostedAiAttestation, readHostedSessionConfig } from "@/lib/assistant/hostedTestSession.server";
 import OpenAI from "openai";
 import { ASSISTANT_CHAT_CONFIG } from "@/lib/assistant/chatConfig";
-import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration } from "@/lib/assistant/chatEnvironment";
+import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration, isAssistantPersistenceConfigured } from "@/lib/assistant/chatEnvironment";
 import { parseAssistantChatRequest } from "@/lib/assistant/chatContract";
 import { createAssistantRlsClient, getAssistantRequestIdentity } from "@/lib/assistant/chatIdentity";
 import { createConfiguredAssistantRateLimiter } from "@/lib/assistant/rateLimiter";
@@ -29,6 +29,15 @@ import { DEFAULT_LOCALE, normalizeLocale } from "@/i18n/config";
 import { buildUnifiedPersonContext } from "@/lib/person-context";
 import { ChatScopeNotFoundError, resolveVerifiedChatScope } from "@/lib/assistant/chatScope";
 import { getActiveTaskDecisions } from "@/lib/happy/taskDecisions.server";
+import { createAssistantLinkPolicy, type AssistantLinkPolicy } from "@/lib/assistant/assistantLinkGuard";
+import { offerUrlsFromGiftToolResult, withDefaultBudget, withoutUnstatedBudget } from "@/lib/assistant/giftToolResult";
+import { applicableGiftBudget, detectGiftOccasion, extractBudgetStatement, formatGiftBudgetContext, isStatedBudgetAmount, occasionFromCategory, type GiftBudgetEntry, type GiftOccasionKey } from "@/lib/assistant/giftBudgetMemory";
+import { loadPersonGiftBudgetMemory } from "@/lib/assistant/giftBudgetMemory.server";
+import { withServerPersonResolution, type ServerPersonAttribution } from "@/lib/assistant/serverPersonResolution";
+import { isGiftBudgetStoreEnabled, recordGiftBudget } from "@/lib/assistant/giftBudgetStore.server";
+import { MEMORY_GENERATION_HEADER, parseClientMemoryGeneration, readMemoryGeneration, shouldDropClientConversation, type MemoryGeneration } from "@/lib/assistant/memoryGeneration";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const runtime = "nodejs";
 // Explicit so the limit is validated by the Vercel build, not inferred from plan defaults.
@@ -45,6 +54,7 @@ export async function POST(request: Request) {
     );
   }
   const body = parsedBody.value;
+  const clientMemoryGeneration = parseClientMemoryGeneration((body as { memoryGeneration?: unknown } | null)?.memoryGeneration);
 
   const parsed = parseAssistantChatRequest(body);
   if (!parsed.success) {
@@ -69,11 +79,36 @@ export async function POST(request: Request) {
   if (parsed.data.scope.type !== "global" && (identity.kind !== "authenticated" || !identity.userId)) {
     return Response.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
   }
+  // HD-PREVIEW-001: a signed-in user's chat needs server memory (context + saving).
+  // If this deployment cannot provide it, say so before any paid call instead of
+  // answering as a guest and silently storing nothing.
+  if (identity.kind === "authenticated" && identity.userId && !isAssistantPersistenceConfigured()) {
+    logOperationalError("assistant-chat", "configuration-missing", { category: "persistence_missing" });
+    return Response.json(
+      { error: "memory_unavailable" },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   let verifiedScope: Awaited<ReturnType<typeof resolveVerifiedChatScope>> | null = null;
+  const isGiftFlowRequest = Boolean(parsed.data.context.giftRequest);
   let verifiedContextReady = false;
   // Server-verified recipient for the gift tool; set only after context is verified.
   let toolPersonId: string | null = null;
   let toolLocale: string = parsed.data.locale;
+  // Evidence for links in this reply (ISSUE-01): user-typed URLs, the user's saved
+  // gift links and, once the gift pipeline ran, its exact offer URLs. Nothing else.
+  let linkPolicy: AssistantLinkPolicy | null = null;
+  // The one budget the user stated for this person and occasion, used when the model omits it.
+  let toolDefaultBudget: { amount: number; currency: string } | null = null;
+  // What the user actually said in this request and budget memory: the only sources a budget may come from.
+  let toolUserTexts: string[] = [];
+  let toolBudgetEntries: GiftBudgetEntry[] = [];
+  // HD-MEM-002: how the server tied this exchange to a person, and the budget scope of the request.
+  let turnAttribution: ServerPersonAttribution | null = null;
+  // HD-PRIV-001: memory generation read when the request started; every conversation-derived
+  // write carries it and the database rejects it if the user erased their conversations meanwhile.
+  let memoryGeneration: MemoryGeneration = null;
+  let budgetScope: { eventId: string | null; occurrenceDate: string | null; occasion: GiftOccasionKey | null } = { eventId: null, occurrenceDate: null, occasion: null };
   if (identity.kind === "authenticated" && identity.userId) {
     try {
       const rlsSession = createAssistantRlsClient(request);
@@ -94,7 +129,7 @@ export async function POST(request: Request) {
   const rateLimiter = createConfiguredAssistantRateLimiter();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
 
-  return createAssistantChatResponse(
+  const chatResponse = await createAssistantChatResponse(
     body,
     async (messages: AssistantProviderMessage[], signal?: AbortSignal) => {
       if (!apiKey) throw Object.assign(new Error("OpenAI is not configured"), { code: "missing_api_key" });
@@ -186,10 +221,15 @@ export async function POST(request: Request) {
                 userId: identity.userId,
                 personId: toolPersonId,
                 locale: normalizeLocale(toolLocale) ?? DEFAULT_LOCALE,
-                args: parseSuggestGiftsArgs(giftCall.arguments),
+                args: withDefaultBudget(
+                  withoutUnstatedBudget(parseSuggestGiftsArgs(giftCall.arguments), (amount) => isStatedBudgetAmount(amount, { userTexts: toolUserTexts, entries: toolBudgetEntries })),
+                  toolDefaultBudget,
+                ),
                 eventId: verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null,
                 signal,
+                memoryGeneration,
               });
+              linkPolicy?.allow(offerUrlsFromGiftToolResult(giftResult));
               const followUpParams: ChatCompletionCreateParamsStreaming = {
                 model: ASSISTANT_CHAT_CONFIG.model,
                 temperature: ASSISTANT_CHAT_CONFIG.temperature,
@@ -263,17 +303,45 @@ export async function POST(request: Request) {
               content: candidate.data.content,
               sourceText: preparedRequest.message,
               source: "chat_tool",
+              memoryGeneration,
             }).catch(() => undefined);
           }
         }
         if (verifiedContextReady && responseText.trim()) {
-          await saveChatTurn({
+          const savedTurn = await saveChatTurn({
             userId,
             personId: turnPersonId,
-            scope: verifiedScope?.type ?? "global",
+            // A gift-flow chat (opened for one person's event) is stored as an event chat, so the
+            // restored global history can include global chats attributed to a person without
+            // mixing in gift-flow conversations (HD-CHAT-002 segment rules).
+            scope: verifiedScope && verifiedScope.type !== "global" ? verifiedScope.type : isGiftFlowRequest ? "event" : "global",
             userMessage: preparedRequest.message,
             happyResponse: responseText,
-          }).catch(() => undefined);
+            memoryGeneration,
+          }).catch(() => null);
+          // HD-MEM-002: a budget (or "forget the budget") the USER stated is stored for the
+          // server-attributed person, tied to its source turn (deleted with it). Never model text.
+          if (savedTurn && turnPersonId && turnAttribution && isGiftBudgetStoreEnabled()) {
+            const statement = extractBudgetStatement(preparedRequest.message);
+            const rls = statement ? createAssistantRlsClient(request) : null;
+            if (statement && rls) {
+              const statedOccasion = statement === "clear" ? detectGiftOccasion(preparedRequest.message) : statement.occasion;
+              // The request's event scope applies only when the message names no other occasion.
+              const inScope = statement !== "clear" && (!statedOccasion || statedOccasion === budgetScope.occasion);
+              await recordGiftBudget({
+                client: rls.client,
+                personId: turnPersonId,
+                statement: statement === "clear" ? null : statement,
+                occasion: statedOccasion ?? (inScope ? budgetScope.occasion : null),
+                eventId: inScope ? budgetScope.eventId : null,
+                occurrenceDate: inScope ? budgetScope.occurrenceDate : null,
+                statedAt: savedTurn.createdAt,
+                attribution: turnAttribution,
+                source: "chat_message",
+                sourceTurnId: savedTurn.id,
+              });
+            }
+          }
           // Rolling summaries run after the reply so they never delay the user.
           // They are metered under their own feature inside the SEC-01 boundary.
           try { after(() => summarizeConversationsIfDue({ userId })); }
@@ -281,7 +349,7 @@ export async function POST(request: Request) {
         }
         if (!active) return;
         if (responseText.trim()) {
-          await savePersonHappyConversation({ userId, personId: active.id, userMessage: preparedRequest.message, happyResponse: responseText });
+          await savePersonHappyConversation({ userId, personId: active.id, userMessage: preparedRequest.message, happyResponse: responseText, memoryGeneration });
         }
       },
       prepareRequest: async (clientRequest) => {
@@ -291,17 +359,34 @@ export async function POST(request: Request) {
         try {
           const rlsSession = createAssistantRlsClient(request);
           if (!rlsSession) throw new Error("RLS client unavailable");
+          memoryGeneration = await readMemoryGeneration(rlsSession.client, identity.userId);
+          // After an erasure, the browser's in-memory conversation may still hold erased
+          // messages (other tab, other device, stale cache): it is not used as context.
+          if (shouldDropClientConversation(memoryGeneration, clientMemoryGeneration)) {
+            clientRequest = { ...clientRequest, conversation: [] };
+          }
           const homeData = await getHomeRepositoryData(
             rlsSession.client,
             identity.userId,
             rlsSession.accessToken,
             { includeGiftHistory: true },
           );
+          // HD-PREVIEW-001: the user's people, events and knowledge are the context.
+          // The repository reports a failed section instead of throwing; without
+          // them the reply would be a context-less one that looks normal.
+          if (homeData.errors.some((failure) => failure.section === "people" || failure.section === "events" || failure.section === "memories")) {
+            throw new Error("verified context incomplete");
+          }
           const taskDecisions = verifiedScope?.type === "task"
             ? await getActiveTaskDecisions(rlsSession.client, { userId: identity.userId, taskId: verifiedScope.taskId })
             : null;
           if (verifiedScope?.type === "task" && !taskDecisions) throw new Error("task decisions unavailable");
-          const verifiedRequest = buildVerifiedAssistantRequest(clientRequest, homeData, verifiedScope ?? { type: "global", userId: "guest" }, taskDecisions);
+          const resolution = withServerPersonResolution(
+            buildVerifiedAssistantRequest(clientRequest, homeData, verifiedScope ?? { type: "global", userId: "guest" }, taskDecisions),
+            verifiedScope?.type ?? "global",
+          );
+          const verifiedRequest = resolution.request;
+          turnAttribution = resolution.attribution;
           verifiedContextReady = true;
           toolPersonId = verifiedRequest.context.personResolutionStatus === "resolved" ? verifiedRequest.context.activePerson?.id ?? null : null;
           toolLocale = verifiedRequest.locale;
@@ -321,6 +406,12 @@ export async function POST(request: Request) {
           const mergedPersonHistory = active && verifiedRequest.context.personResolutionStatus === "resolved"
             ? await loadMergedPersonHistory({ userId: identity.userId, personId: active.id, legacy: serverHappyConversations, conversation: verifiedRequest.conversation })
             : [];
+          linkPolicy = createAssistantLinkPolicy({
+            locale: verifiedRequest.locale,
+            userMessages: [verifiedRequest.message, ...verifiedRequest.conversation.filter((item) => item.role === "user").map((item) => item.content)],
+            savedUrls: serverSavedGiftLinks.map((link) => link.url),
+            privateNames: homeData.people.map((person) => person.name),
+          });
           const homePerson = active ? homeData.people.find((person) => person.id === active.id) : null;
           const serverPersonMemoryProfile = active && homePerson ? buildUnifiedPersonContext({
             personId: active.id,
@@ -341,7 +432,32 @@ export async function POST(request: Request) {
             personId: memoryPersonId,
             conversation: verifiedRequest.conversation,
             includeRecentTurns: !active,
+            includeUnattributedTurns: Boolean(active),
+            activePersonName: active?.name ?? null,
           });
+          // Budgets the user stated for THIS person (owner RLS + user_id + person_id), newest per scope.
+          const giftContext = verifiedRequest.context.giftContext ?? null;
+          const scopedEventId = verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null;
+          const currentOccasion = detectGiftOccasion(verifiedRequest.message)
+            ?? occasionFromCategory(giftContext?.eventType === "birthday" ? "birthday" : null)
+            ?? occasionFromCategory(scopedEventId ? homeData.events.find((event) => event.id === scopedEventId)?.category : null)
+            ?? occasionFromCategory(giftContext ? homeData.events.find((event) => event.id === giftContext.eventId)?.category : null);
+          // Event scope: a real owned event id (explicit scope or verified gift flow); a synthetic
+          // birthday occurrence ("birthday-<person>:<date>") is kept as occasion + occurrence date.
+          const giftEventId = giftContext && UUID_PATTERN.test(giftContext.eventId) ? giftContext.eventId : null;
+          budgetScope = {
+            eventId: scopedEventId && UUID_PATTERN.test(scopedEventId) ? scopedEventId : giftEventId,
+            occurrenceDate: giftContext?.eventDate && /^\d{4}-\d{2}-\d{2}$/.test(giftContext.eventDate) ? giftContext.eventDate : null,
+            occasion: currentOccasion,
+          };
+          const budgetMemory = active && verifiedRequest.context.personResolutionStatus === "resolved"
+            ? await loadPersonGiftBudgetMemory({ client: rlsSession.client, userId: identity.userId, personId: active.id, currentOccasion, currentEventId: budgetScope.eventId, currentOccurrenceDate: budgetScope.occurrenceDate })
+            : { entries: [] as GiftBudgetEntry[], clearedAt: null };
+          const budgetEntries = budgetMemory.entries;
+          toolDefaultBudget = applicableGiftBudget(budgetEntries);
+          toolBudgetEntries = budgetEntries;
+          toolUserTexts = [verifiedRequest.message, ...verifiedRequest.conversation.filter((item) => item.role === "user").map((item) => item.content)];
+          const serverGiftBudgetContext = active ? formatGiftBudgetContext({ personName: active.name, entries: budgetEntries, currentOccasion, clearedAt: budgetMemory.clearedAt }) : null;
           return {
             request: verifiedRequest,
             serverGiftOutcomes,
@@ -349,18 +465,34 @@ export async function POST(request: Request) {
             serverPets,
             serverPersonMemoryProfile,
             serverShownGiftIdeasContext: formatShownIdeasContext(serverShownGiftIdeas),
-            serverConversationMemory,
+            serverConversationMemory: [serverConversationMemory, serverGiftBudgetContext].filter(Boolean).join("\n\n") || null,
+            linkPolicy,
           };
         } catch (error) {
           verifiedContextReady = false;
           toolPersonId = null;
-          // A temporary context failure must never make the conversation unavailable.
-          logOperationalWarning("assistant-chat", "verified-context-fallback", {
+          linkPolicy = null;
+          toolDefaultBudget = null;
+          toolBudgetEntries = [];
+          toolUserTexts = [];
+          turnAttribution = null;
+          // HD-PREVIEW-001: a signed-in user never gets a context-less reply that
+          // would not be saved yet looks like a normal one. Rethrowing makes the
+          // chat server answer 503 before the budget reservation and the paid call;
+          // the user sees a retryable error instead of a reply without memory.
+          logOperationalWarning("assistant-chat", "verified-context-unavailable", {
             reason: error instanceof Error ? error.name : "unknown",
           });
-          return { request: buildGuestAssistantRequest(clientRequest) };
+          throw error;
         }
       },
     },
   );
+  // HD-PRIV-001: the browser keeps the generation its conversation was built in and
+  // sends it back, so a cache from before an erasure is not used as context.
+  if (memoryGeneration !== null) {
+    try { chatResponse.headers.set(MEMORY_GENERATION_HEADER, String(memoryGeneration)); }
+    catch { /* immutable headers: the client then sends no generation and its cache is dropped */ }
+  }
+  return chatResponse;
 }

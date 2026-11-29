@@ -232,7 +232,8 @@ test("Gift API accepts discovery answers, bypasses session cache and returns dis
   assert.match(route, /answeredQuestions: discoveryRequest\.answeredQuestions/);
   assert.match(route, /skippedQuestions: discoveryRequest\.skippedQuestionIds/);
   assert.match(route, /discovery: giftDiscoveryPromptInput/);
-  assert.match(route, /if \(!hasDiscoverySessionInput\)[\s\S]*saveGiftIdeas/);
+  // HD-MEM-002: the idea cache is keyed without a budget, so it is also skipped when a budget applies.
+  assert.match(route, /if \(!hasDiscoverySessionInput && !pageBudget\.budget\)[\s\S]*saveGiftIdeas/);
 });
 
 test("Gift Workspace keeps answer state, protects races, preserves failed refresh suggestions and supports reset", async () => {

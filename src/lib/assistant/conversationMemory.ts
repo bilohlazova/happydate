@@ -79,10 +79,27 @@ export function selectPersonHistoryForPrompt(input: {
     seenIds.add(turn.id);
     seenPairs.add(key);
     if (live.has(oneLine(turn.userMessage, 4000).toLowerCase())) continue;
-    out.push(turn);
+    out.push({ ...turn, happyResponse: redactUrlsForMemory(turn.happyResponse) });
     if (out.length >= (input.limit ?? PERSON_HISTORY_PROMPT_LIMIT)) break;
   }
   return out;
+}
+
+export const CONTEXT_MAX_UNATTRIBUTED_TURNS = 4;
+
+/**
+ * Old replies were stored before the link guard existed and carry invented
+ * product URLs; repeating them in the prompt made the model re-share them for
+ * days. Memory keeps only the shop name.
+ */
+export function redactUrlsForMemory(text: string): string {
+  return text.replace(/https?:\/\/[^\s<>"'\u0000-\u001f\u007f)\]]+/gi, (match) => {
+    try {
+      return `[link: ${new URL(match).hostname.replace(/^www\./, "")}]`;
+    } catch {
+      return "[link]";
+    }
+  });
 }
 
 /** Server memory block for the chat. Summaries are interpretation, never confirmed facts. */
@@ -90,6 +107,14 @@ export function formatConversationMemoryContext(input: {
   summaries: readonly StoredSummary[];
   recentTurns: readonly StoredTurn[];
   personNames?: ReadonlyMap<string, string>;
+  /**
+   * Earlier exchanges in which no person was identified, shown while a person
+   * is active (HD-MEM-001: "budget 1000" said without a name used to vanish as
+   * soon as the person was recognised). They are labelled as unattributed so
+   * the model asks before applying them to the active person.
+   */
+  unattributedTurns?: readonly StoredTurn[];
+  activePersonName?: string | null;
 }): string | null {
   const summaries = [...input.summaries]
     .sort((a, b) => a.coversUntil.localeCompare(b.coversUntil))
@@ -97,7 +122,11 @@ export function formatConversationMemoryContext(input: {
   const turns = [...input.recentTurns]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     .slice(-CONTEXT_MAX_RECENT_TURNS);
-  if (!summaries.length && !turns.length) return null;
+  const unattributed = [...(input.unattributedTurns ?? [])]
+    .filter((turn) => turn.personId === null)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .slice(-CONTEXT_MAX_UNATTRIBUTED_TURNS);
+  if (!summaries.length && !turns.length && !unattributed.length) return null;
   const who = (personId: string | null) => {
     const name = personId ? input.personNames?.get(personId) : null;
     return name ? ` about ${oneLine(name, 80)}` : "";
@@ -116,7 +145,14 @@ export function formatConversationMemoryContext(input: {
   if (turns.length) {
     sections.push("Most recent earlier exchanges:");
     for (const turn of turns) {
-      sections.push(`• ${dateOf(turn.createdAt)}${who(turn.personId)} — user: ${oneLine(turn.userMessage, 400)} | Happy: ${oneLine(turn.happyResponse, 600)}`);
+      sections.push(`• ${dateOf(turn.createdAt)}${who(turn.personId)} — user: ${oneLine(turn.userMessage, 400)} | Happy: ${oneLine(redactUrlsForMemory(turn.happyResponse), 600)}`);
+    }
+  }
+  if (unattributed.length) {
+    const name = input.activePersonName ? oneLine(input.activePersonName, 80) : "the active person";
+    sections.push(`Recent exchanges where no person was identified (they may or may not be about ${name}). Never assume they are: if one states a budget, an occasion or a detail that could be about ${name}, ask the user in one short question to confirm before using it.`);
+    for (const turn of unattributed) {
+      sections.push(`• ${dateOf(turn.createdAt)} — user: ${oneLine(turn.userMessage, 400)} | Happy: ${oneLine(redactUrlsForMemory(turn.happyResponse), 300)}`);
     }
   }
   return sections.join("\n");

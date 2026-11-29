@@ -28,6 +28,10 @@ test("segment membership is strict: owner, scope and person must all match", () 
   assert.ok(turnBelongsToSegment(turn("t1"), global, OWNER));
   assert.ok(!turnBelongsToSegment(turn("t1", { userId: "user-B" }), global, OWNER), "another owner");
   assert.ok(!turnBelongsToSegment(turn("t1", { personId: "p1" }), global, OWNER), "global scope with a person id is a gift/text-resolved chat");
+  // HD-AUDIT 2026-11-28: rows written since gift-flow chats are stored as scope "event" are plain global chats
+  // the server attributed to a person; they belong to the global history they were typed in.
+  assert.ok(turnBelongsToSegment(turn("t1", { personId: "p1", behaviorVersion: "assistant-2026-11-28.1" }), global, OWNER), "attributed global chat (new server)");
+  assert.ok(!turnBelongsToSegment(turn("t1", { personId: "p1", behaviorVersion: "assistant-2026-11-22.3" }), global, OWNER), "legacy attributed row may be a gift chat");
   assert.ok(!turnBelongsToSegment(turn("t1", { scope: "event" }), global, OWNER));
   assert.ok(!turnBelongsToSegment(turn("t1", { scope: "task" }), global, OWNER));
   assert.ok(turnBelongsToSegment(turn("t2", { scope: "person", personId: "p1" }), person, OWNER));

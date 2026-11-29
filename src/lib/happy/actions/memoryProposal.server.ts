@@ -54,6 +54,9 @@ export async function createMemoryProposalFromCandidate(input: {
   scope: VerifiedChatScope;
   currentUserMessage: string;
   candidate: unknown;
+  /** Where the candidate came from (HD-PRIV-001): chat_tool / conversation_summary are erasable with conversations. */
+  origin?: "chat_tool" | "conversation_summary" | "gift_discovery";
+  memoryGeneration?: number | null;
   client?: SupabaseClient | null;
 }): Promise<MemoryProposalResult> {
   const parsed = memoryProposalCandidateSchema.safeParse(input.candidate);
@@ -77,7 +80,7 @@ export async function createMemoryProposalFromCandidate(input: {
   const tool = getHappyToolDefinition("save_memory");
   if (!tool) return { kind: "unavailable" };
   const key = idempotencyKey(input.userId, target.personId, input.currentUserMessage, parsed.data.content);
-  const { data, error } = await client.from("happy_actions").insert({
+  const base = {
     user_id: input.userId,
     task_id: target.taskId,
     step_id: null,
@@ -85,7 +88,18 @@ export async function createMemoryProposalFromCandidate(input: {
     payload: { personId: target.personId, content: parsed.data.content },
     status: "pending",
     idempotency_key: key,
-  }).select("id").maybeSingle();
+  };
+  // HD-PRIV-001: provenance in its own columns (the payload schema is strict).
+  const provenance = {
+    ...(input.origin ? { origin: input.origin } : {}),
+    ...(typeof input.memoryGeneration === "number" ? { memory_generation: input.memoryGeneration } : {}),
+  };
+  let { data, error } = await client.from("happy_actions").insert({ ...base, ...provenance }).select("id").maybeSingle();
+  // Code deployed before the HD-PRIV migration: the provenance columns do not
+  // exist yet (and neither does erasure), so the proposal is stored as before.
+  if (error && (error.code === "PGRST204" || error.code === "42703") && Object.keys(provenance).length) {
+    ({ data, error } = await client.from("happy_actions").insert(base).select("id").maybeSingle());
+  }
   if (!error && data?.id) return { kind: "created", actionId: data.id, personId: target.personId, content: parsed.data.content };
   if (error?.code === "23505") {
     const { data: pending } = await client.from("happy_actions").select("id,status").eq("user_id", input.userId).eq("idempotency_key", key).maybeSingle();

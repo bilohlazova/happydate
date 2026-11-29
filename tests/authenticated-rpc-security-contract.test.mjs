@@ -14,6 +14,10 @@ const budgetMigration = await readFile(
   "supabase/migrations/20261129120000_create_happy_gift_budgets.sql",
   "utf8",
 );
+const storageCleanupMigration = await readFile(
+  "supabase/migrations/20261129150000_hd_priv_storage_cleanup_queue.sql",
+  "utf8",
+);
 const surveyMigration = await readFile(
   "supabase/migrations/20260823125108_bound_privileged_rpc_payloads.sql",
   "utf8",
@@ -27,6 +31,9 @@ test("all authenticated SECURITY DEFINER RPCs keep explicit identity and grants"
     [surveyMigration, "save_my_onboarding_survey"],
     [erasureMigration, "forget_my_happy_conversations"],
     [budgetMigration, "record_happy_gift_budget"],
+    [storageCleanupMigration, "delete_my_person_with_files"],
+    [storageCleanupMigration, "claim_my_storage_cleanup"],
+    [storageCleanupMigration, "finish_my_storage_cleanup"],
   ]) {
     assert.match(sql, new RegExp(`function public\\.${functionName}[\\s\\S]*?security definer[\\s\\S]*?set search_path = ''`, "i"));
     assert.match(sql, new RegExp(`revoke all on function public\\.${functionName}[\\s\\S]*?from public, anon, authenticated`, "i"));

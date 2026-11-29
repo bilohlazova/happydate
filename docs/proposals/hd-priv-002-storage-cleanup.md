@@ -1,6 +1,15 @@
 # HD-PRIV-002: recovering from partial person deletion (Storage)
 
-Status: proposal. Nothing here has been implemented or run against any remote project.
+Status: **implemented in migration `20261129150000_hd_priv_storage_cleanup_queue.sql`** (HD-PRIV-002b). Not applied to any remote project. The original analysis is kept below; the mechanism actually built is described in the next section.
+
+## Implemented mechanism (HD-PRIV-002b)
+- `delete_my_person_with_files(person, files)` records the exact owned file paths in `storage_cleanup_queue` and deletes the person **in one transaction**. A rollback keeps both; a path outside the caller's folder or bucket allowlist rejects the whole call.
+- The owner's session removes the files (Storage RLS is the second ownership check). `claim_my_storage_cleanup` uses a 2-minute lease, `FOR UPDATE SKIP LOCKED` and at most 5 attempts. `finish_my_storage_cleanup` deletes a row only after its removal succeeded; failures are released with a short code, never a path.
+- Retried after each person deletion and on the People page. A lost acknowledgement or a crashed worker is retried after the lease; removing an already-missing file is a no-op. Rows that used up their attempts stay for account deletion and are reported by count.
+- No cron, service role or new worker; it reuses the owner-session Storage access the app already has.
+- Code deployed before the migration falls back to the previous behaviour.
+- Real-stack CI covers scenarios 1–5 and 7–10. Scenario 6 (person deleted during an AI request) is covered by the HD-PRIV-002 late-writer tests.
+
 
 ## Why a database transaction does not cover the files
 Deleting a person is a single database statement (`delete from people`). Its cascades and the `people_cleanup_owned_data` trigger either all commit or all roll back. Storage objects live in a separate service, and removing them is a separate HTTP call. The two can never be one atomic unit, so the client does this:

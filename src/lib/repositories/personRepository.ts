@@ -10,6 +10,7 @@ import { supabase } from "@/lib/supabaseClient";
 import { getOwnedMemoryImagePaths, MEMORY_IMAGES_BUCKET } from "@/lib/storage/memoryImages";
 import { MEMORY_AUDIO_BUCKET, ownedMemoryAudioPath } from "@/lib/storage/memoryAudio";
 import { listPersonKnowledgeFileValues } from "@/lib/repositories/knowledgeRepository";
+import { isMissingStorageCleanup, processMyStorageCleanup } from "@/lib/repositories/storageCleanupRepository";
 import type {
   PersonGender,
   PersonRelationCategory,
@@ -226,36 +227,54 @@ export async function updatePerson(
 
 /**
  * HD-PRIV-002: deleting a person removes their rows (database cascades and the
- * people_cleanup_owned_data trigger) and then the files stored for them. File
- * paths are collected first, from this person's own rows only, and filtered to
- * the caller's own folder; no path is guessed or searched by text. A storage
- * failure after the rows are gone leaves only unreferenced files of this user,
- * which account deletion still removes (ACCOUNT_STORAGE_BUCKETS).
+ * people_cleanup_owned_data trigger) and the files stored for them. File paths
+ * are collected first, from this person's own rows only, and filtered to the
+ * caller's own folder; no path is guessed or searched by text. If they cannot
+ * be collected, nothing is deleted (the user can retry).
+ *
+ * HD-PRIV-002b: the person and the exact files to remove are recorded in one
+ * transaction (delete_my_person_with_files), then removed from Storage by the
+ * owner's session and acknowledged; anything not acknowledged is retried by
+ * the next cleanup run. Before that migration exists, the previous behaviour
+ * (delete, then best-effort removal) is used.
  */
 export async function deletePerson(personId: string): Promise<void> {
   const { data: sessionData } = await supabase.auth.getSession();
   const userId = sessionData.session?.user?.id ?? null;
   const files = userId ? await collectPersonStoragePaths(userId, personId) : null;
+  if (userId && !files) {
+    throw new Error("[personRepository] deletePerson failed: the person's files could not be listed");
+  }
+  const list = files ? [
+    ...files.symbols.map((path) => ({ bucket: "person-symbols", path })),
+    ...files.images.map((path) => ({ bucket: MEMORY_IMAGES_BUCKET, path })),
+    ...files.audio.map((path) => ({ bucket: MEMORY_AUDIO_BUCKET, path })),
+  ] : [];
 
-  const { error } = await supabase.from("people").delete().eq("id", personId);
-
-  if (error) {
-    throw new Error(
-      `[personRepository] deletePerson failed: ${error.message}`
-    );
+  const queued = await supabase.rpc("delete_my_person_with_files", { p_person_id: personId, p_files: list });
+  if (!queued.error) {
+    await processMyStorageCleanup(supabase);
+    return;
+  }
+  if (!isMissingStorageCleanup(queued.error)) {
+    throw new Error(`[personRepository] deletePerson failed: ${queued.error.message}`);
   }
 
-  if (!files) return;
-  const removals: Array<[string, string[]]> = [
-    ["person-symbols", files.symbols],
-    [MEMORY_IMAGES_BUCKET, files.images],
-    [MEMORY_AUDIO_BUCKET, files.audio],
-  ];
-  for (const [bucket, paths] of removals) {
+  // Schema without HD-PRIV-002b: previous behaviour.
+  const { error } = await supabase.from("people").delete().eq("id", personId);
+  if (error) {
+    throw new Error(`[personRepository] deletePerson failed: ${error.message}`);
+  }
+  for (const bucket of ["person-symbols", MEMORY_IMAGES_BUCKET, MEMORY_AUDIO_BUCKET]) {
+    const paths = list.filter((file) => file.bucket === bucket).map((file) => file.path);
     if (!paths.length) continue;
-    // Best effort: a failure leaves only unreferenced files of this user, which account deletion still removes.
     await supabase.storage.from(bucket).remove(paths).catch(() => undefined);
   }
+}
+
+/** Retries pending file removals of earlier person deletions (People page). */
+export function retryPendingPersonFileCleanup(): Promise<unknown> {
+  return processMyStorageCleanup(supabase);
 }
 
 async function collectPersonStoragePaths(userId: string, personId: string): Promise<{ symbols: string[]; images: string[]; audio: string[] } | null> {

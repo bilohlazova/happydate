@@ -276,3 +276,132 @@ test("storage: owner-only access, other users and anon denied, removal is idempo
   assert.equal(again.error, null, "a rerun of the cleanup is a no-op, not an error");
   assert.ok((await ctx.a.client.storage.from("memory-audio").download(path)).error, "file gone");
 });
+
+// ── HD-PRIV-002b: recoverable Storage cleanup ──────────────────────────────────
+const AUDIO = "memory-audio";
+const audioBody = () => new Blob([new Uint8Array([26, 69, 223, 163, 1, 2, 3, 4])], { type: "audio/webm" });
+
+async function personWithFile(user, name) {
+  const id = await person(user, name);
+  const path = `${user.userId}/${randomUUID()}.webm`;
+  const upload = await user.client.storage.from(AUDIO).upload(path, audioBody(), { contentType: "audio/webm" });
+  assert.equal(upload.error, null, upload.error?.message);
+  const memory = await user.client.from("memories").insert({ user_id: user.userId, person_id: id, type: "memory", value_text: "synthetic note", source: "manual", audio_url: path });
+  assert.equal(memory.error, null, memory.error?.message);
+  return { id, path };
+}
+const exists = async (user, path) => Boolean((await user.client.storage.from(AUDIO).download(path)).data);
+const queueRows = (userId) => count(`select 1 from public.storage_cleanup_queue where user_id = '${userId}'`);
+
+test("cleanup 1+7: DB deletion commits with its file reference; a Storage failure keeps it; a later run removes the file", { skip }, async () => {
+  const { processMyStorageCleanup } = await import("../src/lib/repositories/storageCleanupRepository.ts");
+  const a = ctx.a;
+  const { id, path } = await personWithFile(a, "Synthetic A5");
+  const deleted = await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] });
+  assert.equal(deleted.error, null, deleted.error?.message);
+  assert.deepEqual(deleted.data, { deleted: true, queued: 1 });
+  assert.equal(count(`select 1 from public.people where id = '${id}'`), 0);
+  assert.equal(count(`select 1 from public.memories where audio_url = '${path}'`), 0);
+  // Storage outage: the run claims the row, the removal fails, the row is released with a code.
+  const claim = await a.client.rpc("claim_my_storage_cleanup", { p_limit: 10 });
+  assert.equal(claim.data.length, 1);
+  const failed = await a.client.rpc("finish_my_storage_cleanup", { p_removed: [], p_failed: [claim.data[0].id], p_error: "storage_failed" });
+  assert.equal(failed.error, null);
+  assert.equal(failed.data.remaining, 1);
+  assert.ok(await exists(a, path), "the file is still there");
+  assert.equal(psql(`select attempts || ':' || last_error from public.storage_cleanup_queue where object_path = '${path}'`), "1:storage_failed");
+  assert.doesNotMatch(JSON.stringify(failed.data), /webm|\//, "reporting carries counts only");
+  // Storage is back.
+  const result = await processMyStorageCleanup(a.client);
+  assert.deepEqual(result, { removed: 1, failed: 0, remaining: 0, exhausted: 0 });
+  assert.equal(await exists(a, path), false);
+  assert.equal(queueRows(a.userId), 0);
+});
+
+test("cleanup 2+4: removal succeeded but the acknowledgement was lost / worker restarted: retried after the lease, no error", { skip }, async () => {
+  const { processMyStorageCleanup } = await import("../src/lib/repositories/storageCleanupRepository.ts");
+  const a = ctx.a;
+  const { id, path } = await personWithFile(a, "Synthetic A6");
+  await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] });
+  const claim = await a.client.rpc("claim_my_storage_cleanup", { p_limit: 10 });
+  assert.equal(claim.data.length, 1);
+  assert.equal((await a.client.storage.from(AUDIO).remove([path])).error, null); // removed, then the worker dies before finish
+  assert.deepEqual(await processMyStorageCleanup(a.client), { removed: 0, failed: 0, remaining: 0, exhausted: 0 }, "a live lease is not taken by another run");
+  psql(`update public.storage_cleanup_queue set claimed_until = now() - interval '1 second' where object_path = '${path}'`); // lease expired
+  assert.deepEqual(await processMyStorageCleanup(a.client), { removed: 1, failed: 0, remaining: 0, exhausted: 0 }, "already-missing file: removal is a no-op and the row is acknowledged");
+  assert.equal(queueRows(a.userId), 0);
+});
+
+test("cleanup 3+9: concurrent runs and concurrent deletion requests do each file once", { skip }, async () => {
+  const { processMyStorageCleanup } = await import("../src/lib/repositories/storageCleanupRepository.ts");
+  const a = ctx.a;
+  const { id, path } = await personWithFile(a, "Synthetic A7");
+  const [first, second] = await Promise.all([
+    a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] }),
+    a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] }),
+  ]);
+  assert.equal(first.error, null); assert.equal(second.error, null);
+  assert.deepEqual([first.data.deleted, second.data.deleted].sort(), [false, true]);
+  assert.equal(queueRows(a.userId), 1, "one row");
+  const runs = await Promise.all([processMyStorageCleanup(a.client), processMyStorageCleanup(a.client)]);
+  assert.equal(runs.reduce((sum, run) => sum + run.removed, 0), 1, "removed exactly once");
+  assert.equal(await exists(a, path), false);
+  assert.equal(queueRows(a.userId), 0);
+});
+
+test("cleanup 5+8: another user's path is rejected and the whole deletion rolls back; others cannot claim or acknowledge my rows", { skip }, async () => {
+  const a = ctx.a;
+  const b = ctx.b;
+  const { id, path } = await personWithFile(a, "Synthetic A8");
+  const foreign = `${b.userId}/${randomUUID()}.webm`;
+  const similar = `${a.userId.slice(0, 35)}${a.userId.at(-1) === "0" ? "1" : "0"}/${randomUUID()}.webm`;
+  for (const bad of [foreign, similar, `${a.userId}/../${b.userId}/x.webm`]) {
+    const attempt = await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }, { bucket: AUDIO, path: bad }] });
+    assert.ok(attempt.error, `rejected: ${bad.slice(0, 8)}…`);
+  }
+  const badBucket = await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: "avatars", path }] });
+  assert.ok(badBucket.error, "bucket outside the allowlist");
+  assert.equal(count(`select 1 from public.people where id = '${id}'`), 1, "transaction rolled back: the person still exists");
+  assert.equal(queueRows(a.userId), 0, "and nothing was queued");
+  assert.ok(await exists(a, path));
+  const direct = await a.client.from("storage_cleanup_queue").insert({ user_id: a.userId, bucket: AUDIO, object_path: path });
+  assert.equal(direct.error?.code, "42501", "no direct writes");
+  await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] });
+  const rowId = psql(`select id from public.storage_cleanup_queue where object_path = '${path}'`);
+  assert.deepEqual((await b.client.rpc("claim_my_storage_cleanup", { p_limit: 10 })).data, [], "B claims nothing of A");
+  const bFinish = await b.client.rpc("finish_my_storage_cleanup", { p_removed: [rowId] });
+  assert.equal(bFinish.data.removed, 0, "B cannot acknowledge A's row");
+  assert.deepEqual((await b.client.from("storage_cleanup_queue").select("id")).data, [], "B cannot read A's queue");
+  assert.ok((await ctx.anon.rpc("claim_my_storage_cleanup", { p_limit: 1 })).error, "anon");
+  const pathInError = await a.client.rpc("finish_my_storage_cleanup", { p_removed: [], p_failed: [rowId], p_error: `${a.userId}/secret.webm` });
+  assert.ok(pathInError.error, "an error code can never carry a path");
+  await (await import("../src/lib/repositories/storageCleanupRepository.ts")).processMyStorageCleanup(a.client);
+  assert.equal(await exists(a, path), false);
+});
+
+test("cleanup: retries are bounded; exhausted rows stay for account deletion and are reported by count", { skip }, async () => {
+  const { processMyStorageCleanup } = await import("../src/lib/repositories/storageCleanupRepository.ts");
+  const a = ctx.a;
+  const { id, path } = await personWithFile(a, "Synthetic A9");
+  await a.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] });
+  psql(`update public.storage_cleanup_queue set attempts = 5 where object_path = '${path}'`);
+  assert.deepEqual(await processMyStorageCleanup(a.client), { removed: 0, failed: 0, remaining: 0, exhausted: 0 }, "nothing claimable");
+  const report = await a.client.rpc("finish_my_storage_cleanup", { p_removed: [] });
+  assert.equal(report.data.exhausted, 1);
+  psql(`update public.storage_cleanup_queue set attempts = 0 where object_path = '${path}'`);
+  await processMyStorageCleanup(a.client);
+});
+
+test("cleanup 10: old client (direct delete) still works with the new schema; queue rows go with the account", { skip }, async () => {
+  const a = ctx.a;
+  const legacy = await person(a, "Synthetic A10");
+  const removed = await a.client.from("people").delete().eq("id", legacy).select("id");
+  assert.equal(removed.error, null);
+  assert.equal(removed.data.length, 1);
+  const c = await signUp("c");
+  const { id, path } = await personWithFile(c, "Synthetic C1");
+  await c.client.rpc("delete_my_person_with_files", { p_person_id: id, p_files: [{ bucket: AUDIO, path }] });
+  assert.equal(queueRows(c.userId), 1);
+  psql(`delete from auth.users where id = '${c.userId}'`);
+  assert.equal(queueRows(c.userId), 0, "account deletion removes the queue with the user");
+});

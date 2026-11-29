@@ -1,5 +1,6 @@
 -- HD-PRIV-001/002 rollback (proposal; NOT a migration; never run anywhere).
--- Reverts supabase/migrations/20261129140000_hd_priv_memory_erasure_and_person_cleanup.sql.
+-- Reverts supabase/migrations/20261129150000_hd_priv_storage_cleanup_queue.sql and
+-- supabase/migrations/20261129140000_hd_priv_memory_erasure_and_person_cleanup.sql.
 -- Roll the application code back first: the HD-PRIV code tolerates a missing
 -- epoch table and missing provenance columns, but the Settings → Conversations
 -- erase action needs forget_my_happy_conversations().
@@ -10,6 +11,8 @@
 --  * happy_actions.origin and every memory_generation column are dropped: the
 --    record of which proposals came from chat is lost, so a later
 --    re-application cannot tell chat proposals from page ones.
+--  * storage_cleanup_queue is dropped: files of deleted people still waiting
+--    for removal are no longer tracked (account deletion still removes them).
 --  * memories.person_id goes back to ON DELETE SET NULL: deleting a person
 --    leaves orphaned facts again (the pre-HD-PRIV behaviour).
 -- Guard: refuses to run while any user has erased conversations, unless
@@ -22,8 +25,18 @@ begin
      and coalesce(current_setting('hd_priv.accept_protection_loss', true), 'off') <> 'on' then
     raise exception 'users have erased conversations; set hd_priv.accept_protection_loss = on to roll back anyway';
   end if;
+  if to_regclass('public.storage_cleanup_queue') is not null
+     and exists (select 1 from public.storage_cleanup_queue)
+     and coalesce(current_setting('hd_priv.accept_protection_loss', true), 'off') <> 'on' then
+    raise exception 'file removals are still pending; set hd_priv.accept_protection_loss = on to roll back anyway';
+  end if;
 end
 $guard$;
+
+drop function if exists public.finish_my_storage_cleanup(uuid[], uuid[], text);
+drop function if exists public.claim_my_storage_cleanup(integer);
+drop function if exists public.delete_my_person_with_files(uuid, jsonb);
+drop table if exists public.storage_cleanup_queue;
 
 drop trigger if exists happy_actions_reject_missing_person on public.happy_actions;
 drop function if exists private.reject_action_for_missing_person();
@@ -57,5 +70,5 @@ alter table public.person_happy_conversations drop column if exists memory_gener
 alter table public.happy_chat_turns drop column if exists memory_generation;
 drop table if exists public.happy_memory_epochs;
 
-delete from supabase_migrations.schema_migrations where version = '20261129140000';
+delete from supabase_migrations.schema_migrations where version in ('20261129150000', '20261129140000');
 commit;

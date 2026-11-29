@@ -1,7 +1,7 @@
 import { logHostedAiAttestation, readHostedSessionConfig } from "@/lib/assistant/hostedTestSession.server";
 import OpenAI from "openai";
 import { ASSISTANT_CHAT_CONFIG } from "@/lib/assistant/chatConfig";
-import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration } from "@/lib/assistant/chatEnvironment";
+import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration, isAssistantPersistenceConfigured } from "@/lib/assistant/chatEnvironment";
 import { parseAssistantChatRequest } from "@/lib/assistant/chatContract";
 import { createAssistantRlsClient, getAssistantRequestIdentity } from "@/lib/assistant/chatIdentity";
 import { createConfiguredAssistantRateLimiter } from "@/lib/assistant/rateLimiter";
@@ -76,6 +76,16 @@ export async function POST(request: Request) {
   const identity = await getAssistantRequestIdentity(request);
   if (parsed.data.scope.type !== "global" && (identity.kind !== "authenticated" || !identity.userId)) {
     return Response.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+  }
+  // HD-PREVIEW-001: a signed-in user's chat needs server memory (context + saving).
+  // If this deployment cannot provide it, say so before any paid call instead of
+  // answering as a guest and silently storing nothing.
+  if (identity.kind === "authenticated" && identity.userId && !isAssistantPersistenceConfigured()) {
+    logOperationalError("assistant-chat", "configuration-missing", { category: "persistence_missing" });
+    return Response.json(
+      { error: "memory_unavailable" },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
   }
   let verifiedScope: Awaited<ReturnType<typeof resolveVerifiedChatScope>> | null = null;
   const isGiftFlowRequest = Boolean(parsed.data.context.giftRequest);
@@ -347,6 +357,12 @@ export async function POST(request: Request) {
             rlsSession.accessToken,
             { includeGiftHistory: true },
           );
+          // HD-PREVIEW-001: the user's people, events and knowledge are the context.
+          // The repository reports a failed section instead of throwing; without
+          // them the reply would be a context-less one that looks normal.
+          if (homeData.errors.some((failure) => failure.section === "people" || failure.section === "events" || failure.section === "memories")) {
+            throw new Error("verified context incomplete");
+          }
           const taskDecisions = verifiedScope?.type === "task"
             ? await getActiveTaskDecisions(rlsSession.client, { userId: identity.userId, taskId: verifiedScope.taskId })
             : null;
@@ -446,11 +462,14 @@ export async function POST(request: Request) {
           toolBudgetEntries = [];
           toolUserTexts = [];
           turnAttribution = null;
-          // A temporary context failure must never make the conversation unavailable.
-          logOperationalWarning("assistant-chat", "verified-context-fallback", {
+          // HD-PREVIEW-001: a signed-in user never gets a context-less reply that
+          // would not be saved yet looks like a normal one. Rethrowing makes the
+          // chat server answer 503 before the budget reservation and the paid call;
+          // the user sees a retryable error instead of a reply without memory.
+          logOperationalWarning("assistant-chat", "verified-context-unavailable", {
             reason: error instanceof Error ? error.name : "unknown",
           });
-          return { request: buildGuestAssistantRequest(clientRequest) };
+          throw error;
         }
       },
     },

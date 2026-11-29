@@ -566,7 +566,9 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
                 ? "daily_ai_budget_exceeded"
                 : failure.code === "ai_not_configured"
                   ? "ai_not_configured"
-                  : retryAfter ? "rate_limited" : "request_failed",
+                  : failure.code === "memory_unavailable"
+                    ? "memory_unavailable"
+                    : retryAfter ? "rate_limited" : "request_failed",
               retryAt: retryAfter ? Date.now() + retryAfter * 1_000 : undefined,
             }
           : message,
@@ -827,6 +829,7 @@ export default function ChatAssistantModal({ open, onClose, onPersonMemoryUpdate
             rateLimitLabel={t("conversation.rateLimited")}
             dailyBudgetLabel={t("conversation.dailyBudget")}
             notConfiguredLabel={t("conversation.notConfigured")}
+            memoryUnavailableLabel={t("conversation.memoryUnavailable")}
             retryInLabel={(seconds) => t("conversation.retryIn", { seconds })}
             now={rateLimitNow || Date.now()}
             happyLearning={happyLearning}

@@ -182,12 +182,15 @@ async function runPipeline(input: GiftPipelineInput) {
   // The same canonical person profile Happy Chat uses. A failure to load any
   // optional layer must never block recommendations.
   let personProfile: PersonProfileForStructuredAi | null = null;
+  // HD-SEARCH-001: names that must never reach the product search provider.
+  const searchPrivateTerms: string[] = [person.name ?? ""];
   try {
     const [pets, symbol, legacyConversations] = await Promise.all([
       loadAssistantPetContext({ userId: ownedPerson.userId, personId: person.id }),
       loadAssistantPersonSymbol({ userId: ownedPerson.userId, personId: person.id }),
       loadPersonHappyConversationHistory({ userId: ownedPerson.userId, personId: person.id }),
     ]);
+    searchPrivateTerms.push(...pets.map((pet) => pet.name));
     const happyConversations = await loadMergedPersonHistory({ userId: ownedPerson.userId, personId: person.id, legacy: legacyConversations });
     personProfile = buildUnifiedPersonContext({
       personId: person.id,
@@ -261,6 +264,8 @@ async function runPipeline(input: GiftPipelineInput) {
     suggestions: validated.suggestions,
     budget: giftRecommendationContext.budget,
     locale,
+    privateTerms: searchPrivateTerms,
+    signal: input.signal,
   });
   validated = { ...validated, suggestions: withOffers.suggestions };
   const legacyIdeas = mapSuggestionsToLegacyIdeas(validated.suggestions);

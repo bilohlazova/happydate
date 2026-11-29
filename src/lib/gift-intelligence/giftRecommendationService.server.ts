@@ -111,6 +111,8 @@ export type GiftPipelineInput = {
   /** Which surface asked, recorded with every shown idea. */
   surface: "page" | "chat";
   signal?: AbortSignal;
+  /** HD-PRIV-001: generation of the chat request (chat surface only). */
+  memoryGeneration?: number | null;
 };
 
 /**
@@ -281,6 +283,7 @@ async function runPipeline(input: GiftPipelineInput) {
     userId: ownedPerson.userId,
     personId: person.id,
     source: input.surface,
+    memoryGeneration: input.memoryGeneration ?? null,
     occasion,
     ideas: validated.suggestions.map((idea) => ({
       title: idea.title,

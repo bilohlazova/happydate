@@ -10,6 +10,7 @@ import {
   resetConversationCache,
   type ConversationCache,
 } from "@/lib/assistant/chatConversationCache";
+import { MEMORY_ERASED_EVENT } from "@/lib/happybot/memoryGenerationClient";
 
 /**
  * The only way to mount the HappyBot modal.
@@ -53,6 +54,17 @@ export default function UserScopedChatAssistant(props: Omit<ChatAssistantModalPr
     if (previousOwnerKey.current !== null && ownerKey !== previousOwnerKey.current && open) onClose();
     previousOwnerKey.current = ownerKey;
   }, [ownerKey, open, onClose]);
+
+  useEffect(() => {
+    // HD-PRIV-001: conversations were erased in this tab: drop every kept instance of this
+    // owner (their messages are erased server-side and must not be sent back as context).
+    const onErased = (event: Event) => {
+      const erasedOwner = (event as CustomEvent<{ ownerId?: string }>).detail?.ownerId;
+      if (owner.status === "user" && erasedOwner === owner.userId) setCache(resetConversationCache(ownerKey));
+    };
+    window.addEventListener(MEMORY_ERASED_EVENT, onErased);
+    return () => window.removeEventListener(MEMORY_ERASED_EVENT, onErased);
+  }, [owner, ownerKey]);
 
   const reportActivity = useCallback((reportOwnerKey: string | null, key: string, activity: { busy: boolean; hasMessages: boolean }) => {
     // Ignore late reports from instances of a previous owner.

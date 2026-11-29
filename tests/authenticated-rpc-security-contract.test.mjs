@@ -6,6 +6,10 @@ const reminderMigration = await readFile(
   "supabase/migrations/20260816113917_harden_authenticated_reminder_rpcs.sql",
   "utf8",
 );
+const erasureMigration = await readFile(
+  "supabase/migrations/20261129140000_hd_priv_memory_erasure_and_person_cleanup.sql",
+  "utf8",
+);
 const budgetMigration = await readFile(
   "supabase/migrations/20261129120000_create_happy_gift_budgets.sql",
   "utf8",
@@ -21,6 +25,7 @@ test("all authenticated SECURITY DEFINER RPCs keep explicit identity and grants"
     [reminderMigration, "register_my_push_device"],
     [reminderMigration, "disable_my_push_devices"],
     [surveyMigration, "save_my_onboarding_survey"],
+    [erasureMigration, "forget_my_happy_conversations"],
     [budgetMigration, "record_happy_gift_budget"],
   ]) {
     assert.match(sql, new RegExp(`function public\\.${functionName}[\\s\\S]*?security definer[\\s\\S]*?set search_path = ''`, "i"));

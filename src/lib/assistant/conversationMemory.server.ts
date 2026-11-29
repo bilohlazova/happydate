@@ -21,6 +21,7 @@ import {
 import { runMeteredAiCall, withAiExecutionScope, parseOpenAiUsage } from "./aiExecution.server";
 import { queueKnowledgeCandidate } from "@/lib/happy/learning/knowledgeQueue.server";
 import { logOperationalWarning } from "@/lib/observability/safeLogger";
+import { withMemoryGeneration, type MemoryGeneration } from "./memoryGeneration";
 
 function adminClient(): SupabaseClient {
   return createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
@@ -29,6 +30,20 @@ function adminClient(): SupabaseClient {
 }
 
 type ChatScopeType = "global" | "person" | "event" | "task";
+
+/** Service-role read of the generation (the summarizer runs outside a user session). */
+async function readSummaryGeneration(client: SupabaseClient, userId: string): Promise<MemoryGeneration> {
+  try {
+    const { data, error } = await client.from("happy_memory_epochs").select("generation").eq("user_id", userId).maybeSingle();
+    if (error) return null;
+    const value = (data as { generation?: unknown } | null)?.generation;
+    if (value === undefined || value === null) return 0;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 type TurnRow = { id: string; person_id: string | null; scope: ChatScopeType; user_message: string; happy_response: string; created_at: string };
 const toTurn = (row: TurnRow): StoredTurn => ({
@@ -43,18 +58,20 @@ export async function saveChatTurn(input: {
   scope: ChatScopeType;
   userMessage: string;
   happyResponse: string;
+  /** HD-PRIV-001: generation observed when the request started; checked by the database at write time. */
+  memoryGeneration?: MemoryGeneration;
 }): Promise<{ id: string; createdAt: string } | null> {
   const userMessage = input.userMessage.trim().slice(0, 4_000);
   const happyResponse = input.happyResponse.trim().slice(0, 8_000);
   if (!userMessage || !happyResponse) return null;
-  const { data, error } = await adminClient().from("happy_chat_turns").insert({
+  const { data, error } = await adminClient().from("happy_chat_turns").insert(withMemoryGeneration({
     user_id: input.userId,
     person_id: input.personId,
     scope: input.scope,
     user_message: userMessage,
     happy_response: happyResponse,
     behavior_version: ASSISTANT_BEHAVIOR_MANIFEST.behaviorVersion,
-  }).select("id,created_at").single();
+  }, input.memoryGeneration ?? null)).select("id,created_at").single();
   if (error) throw new Error(`[conversationMemory] save failed: ${error.message}`);
   // The id lets HD-MEM-002 tie a budget to its source turn (cascade on erasure).
   const row = data as { id?: unknown; created_at?: unknown } | null;
@@ -180,6 +197,9 @@ async function summarizeTurns(userId: string, turns: readonly StoredTurn[], sign
 export async function summarizeConversationsIfDue(input: { userId: string; signal?: AbortSignal }): Promise<void> {
   try {
     const client = adminClient();
+    // HD-PRIV-001: the generation is read BEFORE the turns; a summary of turns that
+    // were erased while the model was writing it is refused by the database.
+    const memoryGeneration = await readSummaryGeneration(client, input.userId);
     const { data, error } = await client.from("happy_chat_turns")
       .select("id,person_id,scope,user_message,happy_response,created_at")
       .eq("user_id", input.userId).is("summarized_at", null)
@@ -193,7 +213,7 @@ export async function summarizeConversationsIfDue(input: { userId: string; signa
       if (!batch) continue;
       const result = await summarizeTurns(input.userId, batch, input.signal);
       if (!result) continue;
-      const { error: insertError } = await client.from("happy_conversation_summaries").insert({
+      const { error: insertError } = await client.from("happy_conversation_summaries").insert(withMemoryGeneration({
         user_id: input.userId,
         person_id: personId,
         summary: result.summary,
@@ -202,7 +222,7 @@ export async function summarizeConversationsIfDue(input: { userId: string; signa
         covers_from: batch[0].createdAt,
         covers_until: batch[batch.length - 1].createdAt,
         behavior_version: ASSISTANT_BEHAVIOR_MANIFEST.behaviorVersion,
-      });
+      }, memoryGeneration));
       if (insertError) continue;
       await client.from("happy_chat_turns").update({ summarized_at: new Date().toISOString() })
         .eq("user_id", input.userId).in("id", batch.map((turn) => turn.id));
@@ -212,7 +232,7 @@ export async function summarizeConversationsIfDue(input: { userId: string; signa
         const source = batch.find((turn) => isFactStatedByUser(fact, [turn]));
         if (!source) continue;
         await queueKnowledgeCandidate({
-          userId: input.userId, personId, content: fact, sourceText: source.userMessage, source: "conversation_summary",
+          userId: input.userId, personId, content: fact, sourceText: source.userMessage, source: "conversation_summary", memoryGeneration,
         }).catch(() => undefined);
       }
     }

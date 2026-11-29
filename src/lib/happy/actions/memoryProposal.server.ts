@@ -54,6 +54,9 @@ export async function createMemoryProposalFromCandidate(input: {
   scope: VerifiedChatScope;
   currentUserMessage: string;
   candidate: unknown;
+  /** Where the candidate came from (HD-PRIV-001): chat_tool / conversation_summary are erasable with conversations. */
+  origin?: "chat_tool" | "conversation_summary" | "gift_discovery";
+  memoryGeneration?: number | null;
   client?: SupabaseClient | null;
 }): Promise<MemoryProposalResult> {
   const parsed = memoryProposalCandidateSchema.safeParse(input.candidate);
@@ -85,6 +88,9 @@ export async function createMemoryProposalFromCandidate(input: {
     payload: { personId: target.personId, content: parsed.data.content },
     status: "pending",
     idempotency_key: key,
+    // HD-PRIV-001: provenance in its own columns (the payload schema is strict).
+    ...(input.origin ? { origin: input.origin } : {}),
+    ...(typeof input.memoryGeneration === "number" ? { memory_generation: input.memoryGeneration } : {}),
   }).select("id").maybeSingle();
   if (!error && data?.id) return { kind: "created", actionId: data.id, personId: target.personId, content: parsed.data.content };
   if (error?.code === "23505") {

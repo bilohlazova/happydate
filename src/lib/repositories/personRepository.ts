@@ -7,6 +7,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from "@/lib/supabaseClient";
+import { getOwnedMemoryImagePaths, MEMORY_IMAGES_BUCKET } from "@/lib/storage/memoryImages";
+import { MEMORY_AUDIO_BUCKET, ownedMemoryAudioPath } from "@/lib/storage/memoryAudio";
+import { listPersonKnowledgeFileValues } from "@/lib/repositories/knowledgeRepository";
 import type {
   PersonGender,
   PersonRelationCategory,
@@ -221,12 +224,56 @@ export async function updatePerson(
   return data;
 }
 
+/**
+ * HD-PRIV-002: deleting a person removes their rows (database cascades and the
+ * people_cleanup_owned_data trigger) and then the files stored for them. File
+ * paths are collected first, from this person's own rows only, and filtered to
+ * the caller's own folder; no path is guessed or searched by text. A storage
+ * failure after the rows are gone leaves only unreferenced files of this user,
+ * which account deletion still removes (ACCOUNT_STORAGE_BUCKETS).
+ */
 export async function deletePerson(personId: string): Promise<void> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user?.id ?? null;
+  const files = userId ? await collectPersonStoragePaths(userId, personId) : null;
+
   const { error } = await supabase.from("people").delete().eq("id", personId);
 
   if (error) {
     throw new Error(
       `[personRepository] deletePerson failed: ${error.message}`
     );
+  }
+
+  if (!files) return;
+  const removals: Array<[string, string[]]> = [
+    ["person-symbols", files.symbols],
+    [MEMORY_IMAGES_BUCKET, files.images],
+    [MEMORY_AUDIO_BUCKET, files.audio],
+  ];
+  for (const [bucket, paths] of removals) {
+    if (!paths.length) continue;
+    // Best effort: a failure leaves only unreferenced files of this user, which account deletion still removes.
+    await supabase.storage.from(bucket).remove(paths).catch(() => undefined);
+  }
+}
+
+async function collectPersonStoragePaths(userId: string, personId: string): Promise<{ symbols: string[]; images: string[]; audio: string[] } | null> {
+  try {
+    const [symbols, knowledgeFiles] = await Promise.all([
+      supabase.from("person_symbols").select("image_path").eq("user_id", userId).eq("person_id", personId),
+      listPersonKnowledgeFileValues(supabase, { userId, personId }),
+    ]);
+    const ownFolder = `${userId}/`;
+    const symbolPaths = ((symbols.data ?? []) as Array<{ image_path?: unknown }>)
+      .map((row) => (typeof row.image_path === "string" ? row.image_path : ""))
+      .filter((path) => path.startsWith(`${ownFolder}${personId}/`));
+    const images = getOwnedMemoryImagePaths(knowledgeFiles.images, userId).acceptedPaths;
+    const audio = knowledgeFiles.audio
+      .map((value) => ownedMemoryAudioPath(value, userId))
+      .filter((path): path is string => Boolean(path));
+    return { symbols: [...new Set(symbolPaths)], images, audio: [...new Set(audio)] };
+  } catch {
+    return null;
   }
 }

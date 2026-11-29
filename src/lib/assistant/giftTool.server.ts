@@ -60,6 +60,8 @@ export async function runSuggestGiftsTool(input: {
   args: SuggestGiftsArgs;
   eventId?: string | null;
   signal?: AbortSignal;
+  /** HD-PRIV-001: generation observed when the chat request started. */
+  memoryGeneration?: number | null;
 }): Promise<string> {
   try {
     const ownedPerson = await findOwnedGiftPerson(input.userId, input.personId);
@@ -80,6 +82,7 @@ export async function runSuggestGiftsTool(input: {
       discoveryRequest: normalizeGiftDiscoveryRequest({}),
       surface: "chat",
       signal: input.signal ?? AbortSignal.timeout(GIFT_AI_TIMEOUT_MS),
+      memoryGeneration: input.memoryGeneration ?? null,
     });
     // Keeps the gift page and the chat on the same set of shown ideas.
     await saveGiftIdeas(ownedPerson, occasion, input.locale, result.ideas).catch(() => {

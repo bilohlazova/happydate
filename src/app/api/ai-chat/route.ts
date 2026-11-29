@@ -35,6 +35,7 @@ import { applicableGiftBudget, detectGiftOccasion, extractBudgetStatement, forma
 import { loadPersonGiftBudgetMemory } from "@/lib/assistant/giftBudgetMemory.server";
 import { withServerPersonResolution, type ServerPersonAttribution } from "@/lib/assistant/serverPersonResolution";
 import { isGiftBudgetStoreEnabled, recordGiftBudget } from "@/lib/assistant/giftBudgetStore.server";
+import { MEMORY_GENERATION_HEADER, parseClientMemoryGeneration, readMemoryGeneration, shouldDropClientConversation, type MemoryGeneration } from "@/lib/assistant/memoryGeneration";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -53,6 +54,7 @@ export async function POST(request: Request) {
     );
   }
   const body = parsedBody.value;
+  const clientMemoryGeneration = parseClientMemoryGeneration((body as { memoryGeneration?: unknown } | null)?.memoryGeneration);
 
   const parsed = parseAssistantChatRequest(body);
   if (!parsed.success) {
@@ -93,6 +95,9 @@ export async function POST(request: Request) {
   let toolBudgetEntries: GiftBudgetEntry[] = [];
   // HD-MEM-002: how the server tied this exchange to a person, and the budget scope of the request.
   let turnAttribution: ServerPersonAttribution | null = null;
+  // HD-PRIV-001: memory generation read when the request started; every conversation-derived
+  // write carries it and the database rejects it if the user erased their conversations meanwhile.
+  let memoryGeneration: MemoryGeneration = null;
   let budgetScope: { eventId: string | null; occurrenceDate: string | null; occasion: GiftOccasionKey | null } = { eventId: null, occurrenceDate: null, occasion: null };
   if (identity.kind === "authenticated" && identity.userId) {
     try {
@@ -114,7 +119,7 @@ export async function POST(request: Request) {
   const rateLimiter = createConfiguredAssistantRateLimiter();
   const apiKey = process.env.OPENAI_API_KEY?.trim();
 
-  return createAssistantChatResponse(
+  const chatResponse = await createAssistantChatResponse(
     body,
     async (messages: AssistantProviderMessage[], signal?: AbortSignal) => {
       if (!apiKey) throw Object.assign(new Error("OpenAI is not configured"), { code: "missing_api_key" });
@@ -212,6 +217,7 @@ export async function POST(request: Request) {
                 ),
                 eventId: verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null,
                 signal,
+                memoryGeneration,
               });
               linkPolicy?.allow(offerUrlsFromGiftToolResult(giftResult));
               const followUpParams: ChatCompletionCreateParamsStreaming = {
@@ -287,6 +293,7 @@ export async function POST(request: Request) {
               content: candidate.data.content,
               sourceText: preparedRequest.message,
               source: "chat_tool",
+              memoryGeneration,
             }).catch(() => undefined);
           }
         }
@@ -300,6 +307,7 @@ export async function POST(request: Request) {
             scope: verifiedScope && verifiedScope.type !== "global" ? verifiedScope.type : isGiftFlowRequest ? "event" : "global",
             userMessage: preparedRequest.message,
             happyResponse: responseText,
+            memoryGeneration,
           }).catch(() => null);
           // HD-MEM-002: a budget (or "forget the budget") the USER stated is stored for the
           // server-attributed person, tied to its source turn (deleted with it). Never model text.
@@ -331,7 +339,7 @@ export async function POST(request: Request) {
         }
         if (!active) return;
         if (responseText.trim()) {
-          await savePersonHappyConversation({ userId, personId: active.id, userMessage: preparedRequest.message, happyResponse: responseText });
+          await savePersonHappyConversation({ userId, personId: active.id, userMessage: preparedRequest.message, happyResponse: responseText, memoryGeneration });
         }
       },
       prepareRequest: async (clientRequest) => {
@@ -341,6 +349,12 @@ export async function POST(request: Request) {
         try {
           const rlsSession = createAssistantRlsClient(request);
           if (!rlsSession) throw new Error("RLS client unavailable");
+          memoryGeneration = await readMemoryGeneration(rlsSession.client, identity.userId);
+          // After an erasure, the browser's in-memory conversation may still hold erased
+          // messages (other tab, other device, stale cache): it is not used as context.
+          if (shouldDropClientConversation(memoryGeneration, clientMemoryGeneration)) {
+            clientRequest = { ...clientRequest, conversation: [] };
+          }
           const homeData = await getHomeRepositoryData(
             rlsSession.client,
             identity.userId,
@@ -451,8 +465,15 @@ export async function POST(request: Request) {
             reason: error instanceof Error ? error.name : "unknown",
           });
           return { request: buildGuestAssistantRequest(clientRequest) };
-        }
+                }
       },
     },
   );
+  // HD-PRIV-001: the browser keeps the generation its conversation was built in and
+  // sends it back, so a cache from before an erasure is not used as context.
+  if (memoryGeneration !== null) {
+    try { chatResponse.headers.set(MEMORY_GENERATION_HEADER, String(memoryGeneration)); }
+    catch { /* immutable headers: the client then sends no generation and its cache is dropped */ }
+  }
+  return chatResponse;
 }

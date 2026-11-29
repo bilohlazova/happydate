@@ -2,6 +2,7 @@ export type AiAvailabilityErrorCode =
   | "daily_ai_budget_exceeded"
   | "rate_limited"
   | "ai_not_configured"
+  | "memory_unavailable"
   | "request_failed";
 
 const MAX_RETRY_AFTER_SECONDS = 90_000;
@@ -28,6 +29,9 @@ export function classifyAiAvailabilityError(input: {
       code: "rate_limited",
       retryAfter: normalizeAiRetryAfter(input.retryAfter),
     };
+  }
+  if (input.status === 503 && input.error === "memory_unavailable") {
+    return { code: "memory_unavailable", retryAfter: null };
   }
   if (input.status === 503 && input.error === "ai_not_configured") {
     return { code: "ai_not_configured", retryAfter: null };

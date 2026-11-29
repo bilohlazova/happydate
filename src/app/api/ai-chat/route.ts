@@ -31,25 +31,12 @@ import { ChatScopeNotFoundError, resolveVerifiedChatScope } from "@/lib/assistan
 import { getActiveTaskDecisions } from "@/lib/happy/taskDecisions.server";
 import { createAssistantLinkPolicy, type AssistantLinkPolicy } from "@/lib/assistant/assistantLinkGuard";
 import { offerUrlsFromGiftToolResult, withDefaultBudget, withoutUnstatedBudget } from "@/lib/assistant/giftToolResult";
-import { applicableGiftBudget, detectGiftOccasion, formatGiftBudgetContext, isStatedBudgetAmount, occasionFromCategory, type GiftBudgetEntry } from "@/lib/assistant/giftBudgetMemory";
-import { loadPersonGiftBudgets } from "@/lib/assistant/giftBudgetMemory.server";
-import { resolvePersonOnServer } from "@/lib/assistant/serverPersonResolution";
-import type { AssistantChatRequest } from "@/lib/assistant/chatContract";
+import { applicableGiftBudget, detectGiftOccasion, extractBudgetStatement, formatGiftBudgetContext, isStatedBudgetAmount, occasionFromCategory, type GiftBudgetEntry, type GiftOccasionKey } from "@/lib/assistant/giftBudgetMemory";
+import { loadPersonGiftBudgetMemory } from "@/lib/assistant/giftBudgetMemory.server";
+import { withServerPersonResolution, type ServerPersonAttribution } from "@/lib/assistant/serverPersonResolution";
+import { isGiftBudgetStoreEnabled, recordGiftBudget } from "@/lib/assistant/giftBudgetStore.server";
 
-/**
- * The browser's person resolution can be "none" only because its people list
- * was not loaded yet (production: 25/25 turns unattributed). For the global chat
- * the server resolves again over its own owner-verified people; an explicit
- * scope, a browser "resolved" (already ownership-checked) or "ambiguous" is kept.
- */
-function withServerPersonResolution(request: AssistantChatRequest, scopeType: string): AssistantChatRequest {
-  if (scopeType !== "global" || request.context.personResolutionStatus !== "none") return request;
-  const result = resolvePersonOnServer({ message: request.message, conversation: request.conversation, people: request.context.people });
-  if (result.status === "ambiguous") return { ...request, context: { ...request.context, personResolutionStatus: "ambiguous" } };
-  if (result.status !== "resolved") return request;
-  const activePerson = request.context.people.find((person) => person.id === result.personId) ?? null;
-  return activePerson ? { ...request, context: { ...request.context, activePerson, personResolutionStatus: "resolved" } } : request;
-}
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const runtime = "nodejs";
 // Explicit so the limit is validated by the Vercel build, not inferred from plan defaults.
@@ -104,6 +91,9 @@ export async function POST(request: Request) {
   // What the user actually said in this request and budget memory: the only sources a budget may come from.
   let toolUserTexts: string[] = [];
   let toolBudgetEntries: GiftBudgetEntry[] = [];
+  // HD-MEM-002: how the server tied this exchange to a person, and the budget scope of the request.
+  let turnAttribution: ServerPersonAttribution | null = null;
+  let budgetScope: { eventId: string | null; occurrenceDate: string | null; occasion: GiftOccasionKey | null } = { eventId: null, occurrenceDate: null, occasion: null };
   if (identity.kind === "authenticated" && identity.userId) {
     try {
       const rlsSession = createAssistantRlsClient(request);
@@ -301,7 +291,7 @@ export async function POST(request: Request) {
           }
         }
         if (verifiedContextReady && responseText.trim()) {
-          await saveChatTurn({
+          const savedTurn = await saveChatTurn({
             userId,
             personId: turnPersonId,
             // A gift-flow chat (opened for one person's event) is stored as an event chat, so the
@@ -310,7 +300,30 @@ export async function POST(request: Request) {
             scope: verifiedScope && verifiedScope.type !== "global" ? verifiedScope.type : isGiftFlowRequest ? "event" : "global",
             userMessage: preparedRequest.message,
             happyResponse: responseText,
-          }).catch(() => undefined);
+          }).catch(() => null);
+          // HD-MEM-002: a budget (or "forget the budget") the USER stated is stored for the
+          // server-attributed person, tied to its source turn (deleted with it). Never model text.
+          if (savedTurn && turnPersonId && turnAttribution && isGiftBudgetStoreEnabled()) {
+            const statement = extractBudgetStatement(preparedRequest.message);
+            const rls = statement ? createAssistantRlsClient(request) : null;
+            if (statement && rls) {
+              const statedOccasion = statement === "clear" ? detectGiftOccasion(preparedRequest.message) : statement.occasion;
+              // The request's event scope applies only when the message names no other occasion.
+              const inScope = statement !== "clear" && (!statedOccasion || statedOccasion === budgetScope.occasion);
+              await recordGiftBudget({
+                client: rls.client,
+                personId: turnPersonId,
+                statement: statement === "clear" ? null : statement,
+                occasion: statedOccasion ?? (inScope ? budgetScope.occasion : null),
+                eventId: inScope ? budgetScope.eventId : null,
+                occurrenceDate: inScope ? budgetScope.occurrenceDate : null,
+                statedAt: savedTurn.createdAt,
+                attribution: turnAttribution,
+                source: "chat_message",
+                sourceTurnId: savedTurn.id,
+              });
+            }
+          }
           // Rolling summaries run after the reply so they never delay the user.
           // They are metered under their own feature inside the SEC-01 boundary.
           try { after(() => summarizeConversationsIfDue({ userId })); }
@@ -338,10 +351,12 @@ export async function POST(request: Request) {
             ? await getActiveTaskDecisions(rlsSession.client, { userId: identity.userId, taskId: verifiedScope.taskId })
             : null;
           if (verifiedScope?.type === "task" && !taskDecisions) throw new Error("task decisions unavailable");
-          const verifiedRequest = withServerPersonResolution(
+          const resolution = withServerPersonResolution(
             buildVerifiedAssistantRequest(clientRequest, homeData, verifiedScope ?? { type: "global", userId: "guest" }, taskDecisions),
             verifiedScope?.type ?? "global",
           );
+          const verifiedRequest = resolution.request;
+          turnAttribution = resolution.attribution;
           verifiedContextReady = true;
           toolPersonId = verifiedRequest.context.personResolutionStatus === "resolved" ? verifiedRequest.context.activePerson?.id ?? null : null;
           toolLocale = verifiedRequest.locale;
@@ -390,17 +405,29 @@ export async function POST(request: Request) {
             includeUnattributedTurns: Boolean(active),
             activePersonName: active?.name ?? null,
           });
-          // Budgets the user stated for THIS person (owner RLS + user_id + person_id), newest per occasion.
+          // Budgets the user stated for THIS person (owner RLS + user_id + person_id), newest per scope.
+          const giftContext = verifiedRequest.context.giftContext ?? null;
+          const scopedEventId = verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null;
           const currentOccasion = detectGiftOccasion(verifiedRequest.message)
-            ?? occasionFromCategory(verifiedRequest.context.giftContext?.eventType === "birthday" ? "birthday" : null)
-            ?? occasionFromCategory(verifiedScope?.type === "event" || verifiedScope?.type === "task" ? homeData.events.find((event) => event.id === verifiedScope.eventId)?.category : null);
-          const budgetEntries = active && verifiedRequest.context.personResolutionStatus === "resolved"
-            ? await loadPersonGiftBudgets({ client: rlsSession.client, userId: identity.userId, personId: active.id, currentOccasion })
-            : [];
+            ?? occasionFromCategory(giftContext?.eventType === "birthday" ? "birthday" : null)
+            ?? occasionFromCategory(scopedEventId ? homeData.events.find((event) => event.id === scopedEventId)?.category : null)
+            ?? occasionFromCategory(giftContext ? homeData.events.find((event) => event.id === giftContext.eventId)?.category : null);
+          // Event scope: a real owned event id (explicit scope or verified gift flow); a synthetic
+          // birthday occurrence ("birthday-<person>:<date>") is kept as occasion + occurrence date.
+          const giftEventId = giftContext && UUID_PATTERN.test(giftContext.eventId) ? giftContext.eventId : null;
+          budgetScope = {
+            eventId: scopedEventId && UUID_PATTERN.test(scopedEventId) ? scopedEventId : giftEventId,
+            occurrenceDate: giftContext?.eventDate && /^\d{4}-\d{2}-\d{2}$/.test(giftContext.eventDate) ? giftContext.eventDate : null,
+            occasion: currentOccasion,
+          };
+          const budgetMemory = active && verifiedRequest.context.personResolutionStatus === "resolved"
+            ? await loadPersonGiftBudgetMemory({ client: rlsSession.client, userId: identity.userId, personId: active.id, currentOccasion, currentEventId: budgetScope.eventId, currentOccurrenceDate: budgetScope.occurrenceDate })
+            : { entries: [] as GiftBudgetEntry[], clearedAt: null };
+          const budgetEntries = budgetMemory.entries;
           toolDefaultBudget = applicableGiftBudget(budgetEntries);
           toolBudgetEntries = budgetEntries;
           toolUserTexts = [verifiedRequest.message, ...verifiedRequest.conversation.filter((item) => item.role === "user").map((item) => item.content)];
-          const serverGiftBudgetContext = active ? formatGiftBudgetContext({ personName: active.name, entries: budgetEntries, currentOccasion }) : null;
+          const serverGiftBudgetContext = active ? formatGiftBudgetContext({ personName: active.name, entries: budgetEntries, currentOccasion, clearedAt: budgetMemory.clearedAt }) : null;
           return {
             request: verifiedRequest,
             serverGiftOutcomes,
@@ -418,6 +445,7 @@ export async function POST(request: Request) {
           toolDefaultBudget = null;
           toolBudgetEntries = [];
           toolUserTexts = [];
+          turnAttribution = null;
           // A temporary context failure must never make the conversation unavailable.
           logOperationalWarning("assistant-chat", "verified-context-fallback", {
             reason: error instanceof Error ? error.name : "unknown",

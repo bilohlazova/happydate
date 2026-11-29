@@ -39,7 +39,10 @@ type FormState = {
   age: string;
   interests: string;
   occasion: string;
-  budget: number;
+  /** Only a budget the user answered here; null = not stated (server uses memory or asks). */
+  budget: number | null;
+  /** Id of that answer, so a retried request stores it once (HD-MEM-002). */
+  budgetAnswerId: string | null;
   notes: string;
 };
 
@@ -100,7 +103,8 @@ export default function GiftStartPage({
     age: "",
     interests: "",
     occasion: requestedOccasion ?? requestedTitle ?? "",
-    budget: 150,
+    budget: null,
+    budgetAnswerId: null,
     notes: "",
   }));
 
@@ -176,6 +180,7 @@ export default function GiftStartPage({
 
     if (questionType === "budget" && typeof value === "number" && Number.isFinite(value)) {
       nextForm.budget = Math.max(0, Math.round(value));
+      nextForm.budgetAnswerId = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : null;
     } else if (
       questionType === "interests" ||
       questionType === "hobbies" ||
@@ -255,10 +260,11 @@ export default function GiftStartPage({
         personId,
         occasion: nextForm.occasion || nextForm.eventTitle || "general",
         locale,
-        budget: {
+        budget: nextForm.budget === null ? null : {
           amount: nextForm.budget,
           currency: "PLN",
         },
+        budgetAnswerId: nextForm.budgetAnswerId,
         event: {
           id: nextForm.eventId,
           category: nextForm.occasion || nextForm.eventTitle || "general",
@@ -551,6 +557,13 @@ export default function GiftStartPage({
 
             {recommendations.status === "success" && (
               <div className="mt-4" aria-live="polite">
+                {recommendations.budgetUsed && (
+                  <p className="mb-3 text-sm text-slate-600" data-testid="gift-budget-used">
+                    {recommendations.budgetUsed.origin === "answered"
+                      ? t("recommendations.budgetAnswered", { amount: recommendations.budgetUsed.amount, currency: recommendations.budgetUsed.currency })
+                      : t("recommendations.budgetRemembered", { amount: recommendations.budgetUsed.amount, currency: recommendations.budgetUsed.currency, date: recommendations.budgetUsed.statedOn ?? "—" })}
+                  </p>
+                )}
                 {recommendations.suggestions.length > 0 ? (
                   <ol
                     className="grid gap-3"

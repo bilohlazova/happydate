@@ -26,16 +26,38 @@ export interface GiftSuggestionApiResponse {
   error?: unknown;
   cached?: unknown;
   retryAfter?: unknown;
+  budgetUsed?: unknown;
+}
+
+/** The budget the server applied (HD-MEM-002); null when none applied. */
+export type GiftBudgetUsed = {
+  amount: number;
+  currency: string;
+  origin: "answered" | "remembered";
+  statedOn: string | null;
+};
+
+export function normalizeGiftBudgetUsed(value: unknown): GiftBudgetUsed | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.amount !== "number" || !Number.isFinite(raw.amount) || raw.amount <= 0) return null;
+  if (typeof raw.currency !== "string" || !/^[A-Z]{3}$/.test(raw.currency)) return null;
+  if (raw.origin !== "answered" && raw.origin !== "remembered") return null;
+  const statedOn = typeof raw.statedOn === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.statedOn) ? raw.statedOn : null;
+  return { amount: raw.amount, currency: raw.currency, origin: raw.origin, statedOn };
 }
 
 export interface RequestGiftRecommendationsInput {
   personId: string;
   occasion: string;
   locale: string;
+  /** Only a budget the user answered on this page; null lets the server use memory or ask. */
   budget?: {
     amount: number | null;
     currency: string | null;
-  };
+  } | null;
+  /** Id of the budget answer, for idempotent storage on retries. */
+  budgetAnswerId?: string | null;
   event?: {
     id: string | null;
     category: string | null;
@@ -56,6 +78,7 @@ export type GiftRecommendationsResult =
       memoryCandidates: HappyLearningDetectionCandidate[];
       usedLegacyFallback: boolean;
       cached: boolean;
+      budgetUsed: GiftBudgetUsed | null;
     }
   | {
       ok: false;
@@ -144,7 +167,7 @@ export function mapLegacyIdeaToStructuredSuggestion(
 
 export function normalizeGiftSuggestionResponse(
   response: GiftSuggestionApiResponse,
-): Omit<Extract<GiftRecommendationsResult, { ok: true }>, "cached"> {
+): Omit<Extract<GiftRecommendationsResult, { ok: true }>, "cached" | "budgetUsed"> {
   if (Array.isArray(response.suggestions)) {
     return {
       ok: true,
@@ -197,7 +220,8 @@ export async function requestGiftRecommendations(
       personId: input.personId,
       occasion: input.occasion,
       locale: input.locale,
-      budget: input.budget,
+      budget: input.budget ?? null,
+      budgetAnswerId: input.budgetAnswerId ?? null,
       event: input.event,
       discoveryAnswers: input.discoveryAnswers,
       skippedDiscoveryQuestions: input.skippedDiscoveryQuestions,
@@ -224,5 +248,6 @@ export async function requestGiftRecommendations(
   return {
     ...normalizeGiftSuggestionResponse(payload),
     cached: payload.cached === true,
+    budgetUsed: normalizeGiftBudgetUsed(payload.budgetUsed),
   };
 }

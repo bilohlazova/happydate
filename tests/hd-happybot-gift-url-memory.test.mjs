@@ -357,7 +357,9 @@ test("budget loader never uses the service role", async () => {
   const source = await readFile(new URL("../src/lib/assistant/giftBudgetMemory.server.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /SERVICE_ROLE|createClient\(/);
   const route = await readFile(new URL("../src/app/api/ai-chat/route.ts", import.meta.url), "utf8");
-  assert.match(route, /loadPersonGiftBudgets\(\{ client: rlsSession\.client, userId: identity\.userId, personId: active\.id/);
+  assert.match(route, /loadPersonGiftBudgetMemory\(\{ client: rlsSession\.client, userId: identity\.userId, personId: active\.id/);
+  const store = await readFile(new URL("../src/lib/assistant/giftBudgetStore.server.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(store, /SERVICE_ROLE|createClient\(|adminClient/, "the HD-MEM-002 store uses the caller's RLS client only");
 });
 
 test("HD-MEM-001: while a person is active, unattributed exchanges are shown, labelled, never as that person's facts", () => {

@@ -170,10 +170,13 @@ test("7. follow-ups without a name inherit the last named person; another name o
   assert.deepEqual(resolvePersonOnServer({ message: "мама", conversation: [], people: [] }), { status: "none" }, "no verified people, no guess");
 });
 
-test("7b. the route resolves on the server only when the browser said none, and only for the global chat", async () => {
+test("7b. the server alone resolves the global chat's person over its own verified people (HD-MEM-002 Phase D)", async () => {
   const route = await readFile(new URL("../src/app/api/ai-chat/route.ts", import.meta.url), "utf8");
-  assert.match(route, /if \(scopeType !== "global" \|\| request\.context\.personResolutionStatus !== "none"\) return request;/);
-  assert.match(route, /people: request\.context\.people/, "server-verified people only");
+  const resolver = await readFile(new URL("../src/lib/assistant/serverPersonResolution.ts", import.meta.url), "utf8");
+  assert.match(route, /withServerPersonResolution\(\s*buildVerifiedAssistantRequest\(/, "runs on the server-verified projection");
+  assert.match(resolver, /if \(scopeType !== "global"\) \{/, "explicit scopes keep their verified person");
+  assert.match(resolver, /const people = request\.context\.people;/, "server-verified people only");
+  assert.doesNotMatch(resolver, /personResolutionStatus !== "none"\) return request/, "a browser status no longer short-circuits the server");
 });
 
 // ── 8 / 9 / 10: occasions, ranges, currencies; no invented budget ───────────

@@ -1,64 +1,63 @@
-# HD-MEM-002 — Пропозиція: структурована пам'ять бюджету подарунка (НЕ ЗАСТОСОВАНО)
+# HD-MEM-002 — Структурована пам'ять бюджету подарунка
 
-Статус: **пропозиція для review**. Файл навмисно лежить у `docs/proposals/`, а не в `supabase/migrations/`, щоб жоден CI / Supabase Preview / `db push` не міг його застосувати. Він не потрібен для поточного патча.
+Статус: **локальна реалізація, не застосовано ні до staging, ні до production.**
+- Міграція: `supabase/migrations/20261129120000_create_happy_gift_budgets.sql`.
+- Rollback: `docs/proposals/hd-mem-002-rollback.sql`.
+- Прапорець: `HAPPY_GIFT_BUDGET_STORE=1`. Без нього поведінка дорівнює release candidate `assistant-2026-11-28.1`, плюс два виправлення, які діють завжди:
+  - сторінка `/gift/start` більше не надсилає 150 PLN за замовчуванням;
+  - summaries не записують суми.
 
-## 1. Навіщо (і чому не зараз)
-Поточний патч (`assistant-2026-11-28.1`) отримує бюджет **на читанні** з власних повідомлень користувача про цю людину:
-- `happy_chat_turns` + `person_happy_conversations`;
-- RLS-клієнт + `user_id` + `person_id`;
-- Postgres-префільтр `imatch`, щонайбільше 100 бюджетних повідомлень на таблицю.
+## 1. Чому окрема таблиця
+| Кандидат | Чому не підходить |
+|---|---|
+| `memories` (Knowledge) | `person_id … ON DELETE SET NULL`: після видалення людини рядки лишаються з `person_id = NULL` (перевірено на локальній репліці міграцій). Немає суми / валюти / scope. `memory_knowledge_changes` зберігає попередні значення. Knowledge за правилом відкидає бюджет |
+| `happy_task_decisions` | Прив'язана до задачі (`task_id not null`, `kind = 'avoid_gift_theme'`), без людини / суми / валюти |
+| `happy_occasion_*` | Налаштування подій, без суми; `preferences` — один рядок на користувача |
+| Лише read-time з чату (Phase 1.1) | Не може зберегти відповідь `/gift/start` (це не хід чату). Немає прив'язки до конкретної події та року. «Забути» неможливо зафіксувати поза текстом |
 
-Він уже покриває логічні поля: user, person, тип `gift_budget`, сума або діапазон, валюта, подія, джерело (`sourceTurnId`), час, вердикт застосовності. Видалення узгоджене: видалив повідомлення — зник і бюджет. Окремої прихованої копії немає.
+## 2. Логічна модель → колонки
+- User ID → `user_id`. Person ID → `person_id`. Memory type → `memory_type = 'gift_budget'`.
+- Amount / range → `amount_max`, `amount_min`. Currency → `currency` (ISO-4217, необов'язкова: без валюти бот перепитує).
+- Event ID / scope → `event_id` (FK, реальна подія), `occurrence_date` (рік / дата появи), `occasion`.
+  - `scope_key` = `event:<id>:<date>` | `occurrence:<occasion>:<date>` | `occasion:<key>` | `general`.
+- Source type → `source_type` = `chat_message` | `gift_page`.
+- Source reference → `source_turn_id` (FK на `happy_chat_turns`, cascade) або `source_request_id` (id відповіді на сторінці, ідемпотентність).
+- Атрибуція людини → `person_attribution` = `explicit_scope` | `named_in_message` | `follow_up`.
+- Created / Updated / Stated → `created_at`, `updated_at` (тригер), `stated_at`.
+- Validity → `valid_until` (дата події + 14 днів) або вікова евристика (див. §5). Статус: `active` | `superseded` (лише chat) | `cleared` (tombstone).
 
-Структурована таблиця знадобиться лише якщо власник ухвалить **хоча б одне** з рішень:
-1. Бюджет має переживати очищення / ретенцію розмов. Це змінює семантику видалення, тож потрібна окрема UI-кнопка «забути бюджет».
-2. Потрібен UI перегляду / редагування бюджетів (налаштування пам'яті людини).
-3. Бюджет має бути прив'язаний до конкретного `event_id` (день народження 2026 ≠ 2027), а не лише до типу події та вікна давності.
-4. Об'єднання з бюджетом сторінки подарунка (`/gift/start`). Зараз відповідь discovery «budget» ніде не зберігається.
+## 3. Записи, конкурентність, ідемпотентність
+- Єдиний шлях запису — `record_happy_gift_budget(...)`: `SECURITY DEFINER`, `search_path = ''`, `auth.uid()`.
+- Перевіряє: людина належить користувачу; подія належить йому й цій людині; хід чату належить йому й цій людині.
+- `pg_advisory_xact_lock` на `(user, person, scope)`; частковий unique-індекс «один `active` на scope» як backstop.
+- Повтор тієї самої відповіді або ходу повертає наявний id. Старіше твердження, що прийшло пізніше, нічого не змінює.
+- `authenticated` має лише `SELECT` (RLS: власник). Прямих `INSERT / UPDATE / DELETE` немає; `anon` не має нічого.
 
-## 2. Схема (чернетка)
-```sql
-create table public.happy_gift_budgets (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references auth.users(id) on delete cascade,
-  person_id uuid not null references public.people(id) on delete cascade,
-  memory_type text not null default 'gift_budget' check (memory_type = 'gift_budget'),
-  occasion text check (occasion in ('birthday','christmas','anniversary','name_day','valentines','wedding','mothers_day','fathers_day')),
-  event_id uuid references public.events(id) on delete cascade,
-  amount_min numeric(12,2) check (amount_min is null or amount_min > 0),
-  amount_max numeric(12,2) not null check (amount_max > 0 and amount_max <= 1000000),
-  currency text check (currency ~ '^[A-Z]{3}$'),
-  status text not null default 'active' check (status in ('active','superseded','cleared')),
-  source text not null check (source in ('user_message','gift_discovery')),
-  -- Deleting the source message deletes the budget: no hidden copy survives conversation erasure.
-  source_turn_id uuid references public.happy_chat_turns(id) on delete cascade,
-  confidence text not null default 'user_stated' check (confidence in ('user_stated','user_confirmed')),
-  stated_at timestamptz not null,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  check (amount_min is null or amount_min <= amount_max),
-  check (source <> 'user_message' or source_turn_id is not null)
-);
-create unique index happy_gift_budgets_one_active_idx
-  on public.happy_gift_budgets (user_id, person_id, coalesce(occasion, 'none'))
-  where status = 'active';
-create index happy_gift_budgets_owner_person_idx on public.happy_gift_budgets (user_id, person_id, stated_at desc);
+## 4. Семантика видалення
+| Дія | Результат |
+|---|---|
+| «Забудь про бюджет» (чат) | tombstone `cleared` без суми. Старіші відповіді сторінки в цьому scope видаляються; старіші chat-рядки → `superseded`. Блокує й старіший текст історії, summaries, кеш ідей |
+| Новий бюджет у тому самому scope | попередня відповідь сторінки видаляється; chat-рядок → `superseded` (лише для дедуплікації: його хід не перечитується як бюджет) |
+| Видалити хід / розмови | cascade з `source_turn_id` |
+| Видалити подію / людину / акаунт | cascade |
+| Summaries | промпт більше не записує суми; блок бюджету в промпті авторитетний |
+| Кеш ідей `/gift/start` | не читається й не пишеться, якщо бюджет застосовано (ключ кешу не містить бюджету) |
 
-alter table public.happy_gift_budgets enable row level security;
-revoke all on table public.happy_gift_budgets from anon, authenticated;
-grant select, delete on table public.happy_gift_budgets to authenticated;
-grant select, insert, update (status, updated_at) on table public.happy_gift_budgets to service_role;
-create policy "happy_gift_budgets_select_own" on public.happy_gift_budgets for select to authenticated using ((select auth.uid()) = user_id);
-create policy "happy_gift_budgets_delete_own" on public.happy_gift_budgets for delete to authenticated using ((select auth.uid()) = user_id);
-```
-**Обов'язкові супутні зміни:**
-- `saveChatTurn` має повертати `id`;
-- запис робить сервер після збереження ходу: та сама функція `extractBudgetStatement`, лише з тексту користувача, із заміною попереднього `active` → `superseded` в одній транзакції (RPC);
-- експорт даних акаунта: `exportOwnedRows("happy_gift_budgets")`;
-- RLS-тести ізоляції власника в CI;
-- feature flag для запису й читання.
+## 5. Актуальність (90 / 180 днів)
+- **Бюджет конкретної події:** діє до `occurrence_date + 14` днів, потім `stale` (бот перепитує). Бюджет іншої події чи іншого року — `other_occasion`.
+  - Обґрунтування: бюджет — рішення про один подарунок; після події він не має сенсу.
+- **Бюджет типу події без дати / загальний:** 180 / 90 днів лишаються **тимчасовою евристикою**.
+  - Вони лише вмикають уточнення і нічого не видаляють.
+  - Емпіричної бази немає: у production 0 бюджетних повідомлень.
+  - **Потрібне продуктове рішення.** Варіанти: «до наступної появи цієї події»; або «завжди підтверджувати, якщо старше N».
+- `follow_up` (людину успадковано з попередніх повідомлень) завжди `confirm_person`. Бюджет конкретної події для запиту без події — `confirm_occasion`.
 
-Backfill не потрібен: у production 0 бюджетних повідомлень (перевірено агрегатно `~*`-префільтром).
+## 6. Rollback
+1. Без втрати даних: прибрати `HAPPY_GIFT_BUDGET_STORE`. Читання й запис таблиці вимикаються.
+2. З видаленням: `docs/proposals/hd-mem-002-rollback.sql` (перевірено: rollback → повторне застосування).
 
-## 3. Rollback
-Прапорець вимикає запис і читання. Таблиця адитивна; `drop table` — лише окремим рішенням. Поточний механізм на читанні залишається запасним.
+## 7. Відкриті рішення власника
+1. Чи має «стерти розмови» (`forget_my_happy_conversations`) видаляти й бюджети, введені на сторінці. Зараз вони видаляються лише з людиною / подією / акаунтом або командою «забудь».
+2. Політика актуальності з §5.
+3. UI перегляду / зміни бюджету (є лише рядок «Бюджет: … · з розмови …» на `/gift/start`).
+4. Експорт даних акаунта: додати `happy_gift_budgets` (зараз не додано).

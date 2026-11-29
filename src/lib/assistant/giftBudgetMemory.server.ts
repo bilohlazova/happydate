@@ -1,7 +1,8 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { logOperationalWarning } from "@/lib/observability/safeLogger";
-import { BUDGET_PREFILTER_PG_REGEX, buildGiftBudgetMemory, type BudgetSourceTurn, type GiftBudgetEntry, type GiftOccasionKey } from "./giftBudgetMemory";
+import { BUDGET_PREFILTER_PG_REGEX, buildGiftBudgetMemory, latestBudgetClear, type BudgetSourceTurn, type GiftBudgetEntry, type GiftOccasionKey, type StoredGiftBudgetRecord } from "./giftBudgetMemory";
+import { isGiftBudgetStoreEnabled, loadStoredGiftBudgets } from "./giftBudgetStore.server";
 
 /** Candidate (budget-mentioning) messages per person and table. Ordinary messages never count toward it. */
 export const BUDGET_TURN_LIMIT = 100;
@@ -22,6 +23,26 @@ export async function loadPersonGiftBudgets(input: {
   currentOccasion: GiftOccasionKey | null;
   now?: Date;
 }): Promise<GiftBudgetEntry[]> {
+  return (await loadPersonGiftBudgetMemory(input)).entries;
+}
+
+/**
+ * Budgets for one person from every source: the user's attributed chat
+ * messages (read-time) and, when HAPPY_GIFT_BUDGET_STORE=1, the structured
+ * store (chat statements, /gift/start answers, "forget" tombstones).
+ */
+export async function loadPersonGiftBudgetMemory(input: {
+  client: SupabaseClient;
+  userId: string;
+  personId: string;
+  currentOccasion: GiftOccasionKey | null;
+  currentEventId?: string | null;
+  currentOccurrenceDate?: string | null;
+  now?: Date;
+  /** Defaults to HAPPY_GIFT_BUDGET_STORE; tests pass it explicitly. */
+  includeStored?: boolean;
+}): Promise<{ entries: GiftBudgetEntry[]; clearedAt: string | null }> {
+  const includeStored = input.includeStored ?? isGiftBudgetStoreEnabled();
   try {
     const read = (table: "happy_chat_turns" | "person_happy_conversations", prefiltered: boolean) => {
       let query = input.client.from(table)
@@ -34,7 +55,11 @@ export async function loadPersonGiftBudgets(input: {
       const filtered = await read(table, true);
       return filtered.error ? read(table, false) : filtered;
     };
-    const [current, legacy] = await Promise.all([readWithFallback("happy_chat_turns"), readWithFallback("person_happy_conversations")]);
+    const [current, legacy, stored] = await Promise.all([
+      readWithFallback("happy_chat_turns"),
+      readWithFallback("person_happy_conversations"),
+      includeStored ? loadStoredGiftBudgets({ client: input.client, userId: input.userId, personId: input.personId }) : Promise.resolve([] as StoredGiftBudgetRecord[]),
+    ]);
     const turns: BudgetSourceTurn[] = [];
     for (const result of [current, legacy]) {
       if (result.error) continue;
@@ -44,9 +69,17 @@ export async function loadPersonGiftBudgets(input: {
         }
       }
     }
-    return buildGiftBudgetMemory({ turns, currentOccasion: input.currentOccasion, now: input.now });
+    const entries = buildGiftBudgetMemory({
+      turns,
+      stored,
+      currentOccasion: input.currentOccasion,
+      currentEventId: input.currentEventId ?? null,
+      currentOccurrenceDate: input.currentOccurrenceDate ?? null,
+      now: input.now,
+    });
+    return { entries, clearedAt: latestBudgetClear(stored) };
   } catch {
     logOperationalWarning("assistant-chat", "gift-budget-memory-skipped");
-    return [];
+    return { entries: [], clearedAt: null };
   }
 }

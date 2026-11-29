@@ -144,6 +144,73 @@ jobs:
         shell: bash
         run: supabase stop --no-backup || true
 
+  database-api:
+    name: Database API / HD-MEM-002 budget store
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CI: "true"
+      RUN_LOCAL_SUPABASE_API_TESTS: "1"
+      LOCAL_SUPABASE_DB_CONTAINER: supabase_db_happydate
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Use pinned Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: 2.122.0
+
+      - name: Start isolated local Supabase (Postgres, GoTrue, PostgREST, Kong) and replay migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          supabase start --exclude studio,imgproxy,logflare,vector,supavisor,edge-runtime,realtime,storage-api,postgres-meta
+          docker exec "$LOCAL_SUPABASE_DB_CONTAINER" pg_isready -U postgres -d postgres
+          # Local-only demo keys of this throwaway stack; masked anyway.
+          eval "$(supabase status -o env)"
+          echo "::add-mask::$ANON_KEY"
+          echo "::add-mask::$SERVICE_ROLE_KEY"
+          {
+            echo "LOCAL_STACK_API_URL=$API_URL"
+            echo "LOCAL_STACK_ANON_KEY=$ANON_KEY"
+            echo "LOCAL_STACK_SERVICE_KEY=$SERVICE_ROLE_KEY"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify complete ordered migration replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          find supabase/migrations -maxdepth 1 -type f -name '*.sql' | sed 's#.*/##' | sort | sed 's/_.*//' > /tmp/expected-migrations
+          docker exec "$LOCAL_SUPABASE_DB_CONTAINER" psql -U postgres -d postgres -At -c \
+            "select version from supabase_migrations.schema_migrations order by version" > /tmp/applied-migrations
+          diff -u /tmp/expected-migrations /tmp/applied-migrations
+
+      - name: Run HD-MEM-002 behavioural tests through Auth, PostgREST and RPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUN_LOCAL_SUPABASE_API_TESTS:-}" = "1"
+          node --experimental-strip-types --test --test-reporter=spec tests/hd-mem-002-supabase-stack.test.mjs 2>&1 | tee /tmp/api-tests.log
+          # A skipped suite is a failure here: the stack must have been exercised.
+          ! grep -qE '(^# |ℹ )skipped [1-9]' /tmp/api-tests.log && grep -qE '(^# |ℹ )pass [1-9]' /tmp/api-tests.log
+
+      - name: Stop temporary Supabase stack
+        if: always()
+        shell: bash
+        run: supabase stop --no-backup || true
+
   redis-session-security:
     name: Redis hosted session / atomic lifecycle
     runs-on: ubuntu-latest
@@ -244,7 +311,7 @@ jobs:
     # Preserve the existing required-check context while diagnostics run independently.
     name: Verify, build and runtime smoke
     if: always()
-    needs: [dependency-security, web-quality, database-security, redis-session-security, android-debug, ios-simulator]
+    needs: [dependency-security, web-quality, database-security, database-api, redis-session-security, android-debug, ios-simulator]
     runs-on: ubuntu-latest
     steps:
       - name: Require every diagnostic gate
@@ -254,7 +321,7 @@ jobs:
           node - <<'JS'
           const jobs = JSON.parse(process.env.RESULTS);
           let failed = false;
-          const required = ['dependency-security', 'web-quality', 'database-security', 'redis-session-security', 'android-debug', 'ios-simulator'];
+          const required = ['dependency-security', 'web-quality', 'database-security', 'database-api', 'redis-session-security', 'android-debug', 'ios-simulator'];
           for (const name of required) {
             const job = jobs[name] ?? {result: 'missing'};
             console.log(`${name}: ${job.result}`);

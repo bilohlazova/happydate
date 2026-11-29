@@ -2,6 +2,7 @@
 // (person deletion) — application-side contracts. Synthetic data only.
 // The database guarantees (triggers, locks, cascades, races) are exercised in
 // tests/sql/hd-priv-local.sql against every migration replayed locally.
+import "./server-test-loader.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -136,4 +137,43 @@ test("person deletion: files are collected from the person's own rows and own fo
   assert.match(repo, /listPersonKnowledgeFileValues\(supabase, \{ userId, personId \}\)/, "memories are read only by the Knowledge Repository");
   assert.match(repo, /ownedMemoryAudioPath\(/);
   assert.doesNotMatch(fn, /\.list\(/, "no listing or prefix search");
+});
+
+test("HD-PRIV deploy-before-migration: a proposal is still stored when the provenance columns do not exist yet", async () => {
+  process.env.NEXT_PUBLIC_SUPABASE_URL ??= "https://synthetic.invalid";
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ??= "sb_publishable_synthetic";
+  const { createMemoryProposalFromCandidate } = await import("../src/lib/happy/actions/memoryProposal.server.ts");
+  const inserts = [];
+  const builder = (table) => {
+    let inserted = null;
+    const result = () => {
+      if (table !== "happy_actions") return { data: [], error: null };
+      if (inserted && ("origin" in inserted || "memory_generation" in inserted)) return { data: null, error: { code: "PGRST204", message: "column not found" } };
+      return { data: { id: "00000000-0000-4000-8000-0000000000aa" }, error: null };
+    };
+    const chain = new Proxy({}, {
+      get(_target, property) {
+        if (property === "then") return (resolve, reject) => Promise.resolve(result()).then(resolve, reject);
+        if (property === "insert") return (row) => { inserted = row; inserts.push(row); return chain; };
+        if (property === "maybeSingle" || property === "single") return () => Promise.resolve(result());
+        return () => chain;
+      },
+    });
+    return chain;
+  };
+  const client = { from: builder };
+  const outcome = await createMemoryProposalFromCandidate({
+    userId: "00000000-0000-4000-8000-000000000001",
+    scope: { type: "person", userId: "00000000-0000-4000-8000-000000000001", personId: "00000000-0000-4000-8000-000000000002" },
+    currentUserMessage: "She loves green tea.",
+    candidate: { kind: "general_person_knowledge", content: "She loves green tea." },
+    origin: "chat_tool",
+    memoryGeneration: 0,
+    client,
+  });
+  assert.equal(outcome.kind, "created", JSON.stringify(outcome));
+  assert.equal(inserts.length, 2, "one retry");
+  assert.equal(inserts[0].origin, "chat_tool");
+  assert.equal("origin" in inserts[1] || "memory_generation" in inserts[1], false, "the retry omits only the provenance columns");
+  assert.deepEqual(inserts[1].payload, inserts[0].payload);
 });

@@ -142,7 +142,8 @@ export async function saveGiftIdeas(
       occasion,
       locale,
       ideas,
-      memory_generation: memoryGeneration,
+      // Omitted when unknown, so code deployed before the HD-PRIV migration still caches.
+      ...(typeof memoryGeneration === "number" ? { memory_generation: memoryGeneration } : {}),
       created_at: new Date().toISOString(),
       expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     },

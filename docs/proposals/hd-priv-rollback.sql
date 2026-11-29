@@ -1,5 +1,6 @@
 -- HD-PRIV-001/002 rollback (proposal; NOT a migration; never run anywhere).
--- Reverts supabase/migrations/20261129150000_hd_priv_storage_cleanup_queue.sql and
+-- Reverts supabase/migrations/20261129160000_hd_priv_storage_cleanup_worker.sql,
+-- supabase/migrations/20261129150000_hd_priv_storage_cleanup_queue.sql and
 -- supabase/migrations/20261129140000_hd_priv_memory_erasure_and_person_cleanup.sql.
 -- Roll the application code back first: the HD-PRIV code tolerates a missing
 -- epoch table and missing provenance columns, but the Settings → Conversations
@@ -33,6 +34,12 @@ begin
 end
 $guard$;
 
+select cron.unschedule(jobname) from cron.job where jobname in ('happydate-storage-cleanup-worker', 'happydate-storage-cleanup-health');
+drop function if exists private.check_storage_cleanup_health();
+drop function if exists private.invoke_storage_cleanup_worker();
+drop function if exists public.finish_storage_cleanup_batch(text, uuid[], uuid[], text);
+drop function if exists public.claim_storage_cleanup_batch(text, integer);
+drop function if exists private.storage_cleanup_worker_authorized(text);
 drop function if exists public.finish_my_storage_cleanup(uuid[], uuid[], text);
 drop function if exists public.claim_my_storage_cleanup(integer);
 drop function if exists public.delete_my_person_with_files(uuid, jsonb);
@@ -70,5 +77,5 @@ alter table public.person_happy_conversations drop column if exists memory_gener
 alter table public.happy_chat_turns drop column if exists memory_generation;
 drop table if exists public.happy_memory_epochs;
 
-delete from supabase_migrations.schema_migrations where version in ('20261129150000', '20261129140000');
+delete from supabase_migrations.schema_migrations where version in ('20261129160000', '20261129150000', '20261129140000');
 commit;

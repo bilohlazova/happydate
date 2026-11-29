@@ -392,6 +392,51 @@ test("cleanup: retries are bounded; exhausted rows stay for account deletion and
   await processMyStorageCleanup(a.client);
 });
 
+test("server worker (HD-PRIV-002c): token-gated, service_role only, removes queued files with no owner session", { skip }, async () => {
+  const { runStorageCleanup } = await import("../supabase/functions/storage-cleanup-worker/worker.ts");
+  const a = ctx.a;
+  const b = ctx.b;
+  const token = `ci-${randomUUID()}-${randomUUID()}`.replace(/[^A-Za-z0-9_-]/g, "");
+  const service = createClient(API_URL, SERVICE_KEY, options);
+  const anon = createClient(API_URL, ANON_KEY, options);
+  // Not configured yet: even service_role is rejected.
+  const unconfigured = await service.rpc("claim_storage_cleanup_batch", { p_token: token, p_limit: 10 });
+  assert.equal(unconfigured.error?.code, "42501");
+  psql(`select vault.create_secret('${token}', 'storage_cleanup_worker_token')`);
+  for (const [label, client] of [["anon", anon], ["authenticated", a.client]]) {
+    const denied = await client.rpc("claim_storage_cleanup_batch", { p_token: token, p_limit: 10 });
+    assert.ok(denied.error, `${label} must not claim`);
+    const finish = await client.rpc("finish_storage_cleanup_batch", { p_token: token, p_removed: [], p_failed: [] });
+    assert.ok(finish.error, `${label} must not finish`);
+  }
+  const wrong = await service.rpc("claim_storage_cleanup_batch", { p_token: `${token}x`, p_limit: 10 });
+  assert.equal(wrong.error?.code, "42501");
+
+  // A's person with a file is deleted; A never comes back. B deleted one just now (grace period).
+  const old = await personWithFile(a, "Synthetic A11");
+  await a.client.rpc("delete_my_person_with_files", { p_person_id: old.id, p_files: [{ bucket: AUDIO, path: old.path }] });
+  psql(`update public.storage_cleanup_queue set created_at = now() - interval '10 minutes' where object_path = '${old.path}'`);
+  const fresh = await personWithFile(b, "Synthetic B11");
+  await b.client.rpc("delete_my_person_with_files", { p_person_id: fresh.id, p_files: [{ bucket: AUDIO, path: fresh.path }] });
+  assert.ok(await exists(a, old.path));
+
+  const run = await runStorageCleanup(service, token);
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  assert.ok(run.body.removed >= 1 && run.body.failed === 0, JSON.stringify(run.body));
+  assert.doesNotMatch(JSON.stringify(run.body), new RegExp(`${a.userId}|${b.userId}|webm`), "counts only");
+  assert.equal(await exists(a, old.path), false, "file removed from real Storage by the worker");
+  assert.equal(count(`select 1 from public.storage_cleanup_queue where object_path = '${old.path}'`), 0);
+  assert.equal(count(`select 1 from public.storage_cleanup_queue where object_path = '${fresh.path}' and attempts = 0`), 1, "rows inside the grace period are left to the owner");
+  assert.ok(await exists(b, fresh.path));
+  // Idempotent: a second run with nothing eligible does nothing.
+  const again = await runStorageCleanup(service, token);
+  assert.equal(again.body.removed, 0);
+  // B's own session still drains B's row (both paths coexist).
+  const { processMyStorageCleanup } = await import("../src/lib/repositories/storageCleanupRepository.ts");
+  assert.equal((await processMyStorageCleanup(b.client)).removed, 1);
+  assert.equal(await exists(b, fresh.path), false);
+});
+
 test("cleanup 10: old client (direct delete) still works with the new schema; queue rows go with the account", { skip }, async () => {
   const a = ctx.a;
   const legacy = await person(a, "Synthetic A10");

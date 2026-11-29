@@ -229,6 +229,6 @@ end;
 $$;
 
 revoke all on function public.record_happy_gift_budget(uuid, text, text, timestamptz, numeric, numeric, text, text, uuid, date, uuid, uuid)
-  from public, anon, service_role;
+  from public, anon, authenticated, service_role;
 grant execute on function public.record_happy_gift_budget(uuid, text, text, timestamptz, numeric, numeric, text, text, uuid, date, uuid, uuid)
   to authenticated;

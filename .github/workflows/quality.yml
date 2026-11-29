@@ -172,11 +172,11 @@ jobs:
         with:
           version: 2.122.0
 
-      - name: Start isolated local Supabase (Postgres, GoTrue, PostgREST, Kong) and replay migrations
+      - name: Start isolated local Supabase (Postgres, GoTrue, PostgREST, Storage, Kong) and replay migrations
         shell: bash
         run: |
           set -euo pipefail
-          supabase start --exclude studio,imgproxy,logflare,vector,supavisor,edge-runtime,realtime,storage-api,postgres-meta
+          supabase start --exclude studio,imgproxy,logflare,vector,supavisor,edge-runtime,realtime,postgres-meta
           docker exec "$LOCAL_SUPABASE_DB_CONTAINER" pg_isready -U postgres -d postgres
           # Local-only demo keys of this throwaway stack; masked anyway.
           eval "$(supabase status -o env)"
@@ -197,12 +197,12 @@ jobs:
             "select version from supabase_migrations.schema_migrations order by version" > /tmp/applied-migrations
           diff -u /tmp/expected-migrations /tmp/applied-migrations
 
-      - name: Run HD-MEM-002 behavioural tests through Auth, PostgREST and RPC
+      - name: Run HD-MEM-002 and HD-PRIV behavioural tests through Auth, PostgREST, RPC and Storage
         shell: bash
         run: |
           set -euo pipefail
           test "${RUN_LOCAL_SUPABASE_API_TESTS:-}" = "1"
-          node --experimental-strip-types --test --test-reporter=spec tests/hd-mem-002-supabase-stack.test.mjs 2>&1 | tee /tmp/api-tests.log
+          node --experimental-strip-types --test --test-concurrency=1 --test-reporter=spec tests/hd-mem-002-supabase-stack.test.mjs tests/hd-priv-supabase-stack.test.mjs 2>&1 | tee /tmp/api-tests.log
           # A skipped suite is a failure here: the stack must have been exercised.
           ! grep -qE '(^# |ℹ )skipped [1-9]' /tmp/api-tests.log && grep -qE '(^# |ℹ )pass [1-9]' /tmp/api-tests.log
 

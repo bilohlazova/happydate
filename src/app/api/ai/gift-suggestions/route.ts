@@ -22,6 +22,7 @@ import { logOperationalError } from "@/lib/observability/safeLogger";
 import { aiExecutionFailureResponse } from "@/lib/assistant/aiExecutionError";
 import { createAssistantRlsClient } from "@/lib/assistant/chatIdentity";
 import { resolvePageGiftBudget } from "@/lib/gifts/pageGiftBudget.server";
+import { readMemoryGeneration } from "@/lib/assistant/memoryGeneration";
 
 // Explicit so the limit is validated by the Vercel build, not inferred from plan defaults.
 export const maxDuration = 300;
@@ -109,8 +110,12 @@ export async function POST(req: Request) {
     // HD-MEM-002: the budget is server-decided. A budget counts only if the user
     // answered it now (and it is stored for HappyBot) or stated it earlier for
     // this person and occasion; the page's old default amount is never a budget.
+    const rls = createAssistantRlsClient(req);
+    // HD-PRIV-001: read before generating, so a conversation erasure that lands
+    // while the ideas are generated rejects the cache write (no resurrection).
+    const memoryGeneration = rls ? await readMemoryGeneration(rls.client, ownedPerson.userId) : null;
     const pageBudget = await resolvePageGiftBudget({
-      rls: createAssistantRlsClient(req),
+      rls,
       userId: ownedPerson.userId,
       personId: ownedPerson.id,
       occasion,
@@ -144,6 +149,7 @@ export async function POST(req: Request) {
       budget: pageBudget.budget,
       discoveryRequest,
       surface: "page",
+      memoryGeneration,
       signal: AbortSignal.timeout(GIFT_AI_TIMEOUT_MS),
     });
     const legacyIdeas = result.ideas;
@@ -151,7 +157,7 @@ export async function POST(req: Request) {
     /* ================= SAVE CACHE ================= */
 
     if (!hasDiscoverySessionInput && !pageBudget.budget) {
-      await saveGiftIdeas(ownedPerson, occasion, locale, legacyIdeas);
+      await saveGiftIdeas(ownedPerson, occasion, locale, legacyIdeas, memoryGeneration);
     }
 
     /* ================= RETURN ================= */

@@ -117,6 +117,42 @@ create trigger memories_reject_missing_source_action
   for each row when (new.source = 'happy_action')
   execute function private.reject_memory_from_missing_action();
 
+-- Gift idea cache: page ideas are built from the person profile, which includes
+-- what the user told HappyBot. Erasure clears the cache, and a page generation
+-- that started before the erasure cannot write it afterwards (same epoch check).
+alter table public.ai_gift_cache add column memory_generation bigint;
+
+create or replace function private.enforce_gift_cache_memory_generation()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_user uuid;
+  v_current bigint;
+begin
+  select user_id into v_user from public.people where id = new.person_id;
+  if v_user is null then
+    return new; -- the person FK rejects the row anyway
+  end if;
+  perform pg_advisory_xact_lock_shared(private.happy_memory_lock_key(v_user));
+  select generation into v_current from public.happy_memory_epochs where user_id = v_user;
+  if v_current is null or v_current = 0 then
+    return new;
+  end if;
+  if new.memory_generation is distinct from v_current then
+    raise exception using errcode = 'P0409',
+      message = 'stale gift idea cache write rejected (erased after the request started)';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function private.enforce_gift_cache_memory_generation() from public, anon, authenticated, service_role;
+create trigger ai_gift_cache_memory_generation
+before insert or update on public.ai_gift_cache
+for each row execute function private.enforce_gift_cache_memory_generation();
+
 create or replace function public.forget_my_happy_conversations()
 returns jsonb
 language plpgsql
@@ -133,6 +169,7 @@ declare
   v_proposals integer := 0;
   v_facts integer := 0;
   v_unknown_origin integer := 0;
+  v_gift_cache integer := 0;
 begin
   if v_user is null then
     raise exception 'Authentication required' using errcode = '42501';
@@ -180,12 +217,18 @@ begin
   -- /gift/start budgets have no source turn and stay.
   delete from public.happy_chat_turns where user_id = v_user;
   get diagnostics v_turns = row_count;
+  -- Cached page ideas may reflect what was said in chat.
+  delete from public.ai_gift_cache c
+   using public.people p
+   where p.id = c.person_id and p.user_id = v_user;
+  get diagnostics v_gift_cache = row_count;
 
   return jsonb_build_object(
     'generation', v_generation,
     'turns', v_turns, 'legacy_turns', v_legacy, 'summaries', v_summaries,
     'shown_ideas', v_shown, 'proposals', v_proposals, 'facts', v_facts,
-    'facts_without_origin_kept', v_unknown_origin
+    'facts_without_origin_kept', v_unknown_origin,
+    'gift_cache', v_gift_cache
   );
 end;
 $$;
@@ -222,3 +265,37 @@ revoke all on function private.cleanup_person_owned_data() from public, anon, au
 create trigger people_cleanup_owned_data
   before delete on public.people
   for each row execute function private.cleanup_person_owned_data();
+
+-- A late writer (a knowledge proposal queued by a chat turn or a summary that
+-- finished after the person was deleted) must not leave an action about a
+-- person who no longer exists: the payload has no FK. FOR KEY SHARE makes a
+-- concurrent person delete wait for this insert, so its cleanup trigger sees
+-- and removes the action; after the delete, the insert is rejected.
+create or replace function private.reject_action_for_missing_person()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_person text := new.payload ->> 'personId';
+begin
+  if v_person is null then
+    return new;
+  end if;
+  if v_person !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+    raise exception using errcode = '22023', message = 'action personId is not a uuid';
+  end if;
+  perform 1 from public.people
+   where id = v_person::uuid and user_id = new.user_id
+   for key share;
+  if not found then
+    raise exception using errcode = 'P0409', message = 'action person no longer exists';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function private.reject_action_for_missing_person() from public, anon, authenticated, service_role;
+create trigger happy_actions_reject_missing_person
+before insert on public.happy_actions
+for each row execute function private.reject_action_for_missing_person();

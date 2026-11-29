@@ -193,5 +193,5 @@ test("Gift recommendation cache is partitioned by active application locale", as
   assert.match(repository, /\.eq\("locale", locale\)/);
   assert.match(repository, /onConflict: "person_id,occasion,locale"/);
   assert.match(route, /getCachedGiftIdeas\(ownedPerson, occasion, locale\)/);
-  assert.match(route, /saveGiftIdeas\(ownedPerson, occasion, locale, legacyIdeas\)/);
+  assert.match(route, /saveGiftIdeas\(ownedPerson, occasion, locale, legacyIdeas, memoryGeneration\)/);
 });

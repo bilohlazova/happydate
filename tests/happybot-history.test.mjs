@@ -99,15 +99,31 @@ test("static guard: the profile history reads happy_chat_turns first and de-dupl
   assert.doesNotMatch(repository, /\.(insert|update|upsert|delete)\s*\(/);
 });
 
-test("this phase adds no migration, no new columns and no schema change", async () => {
+// HD-CHAT-002 was reviewed as the immutable range PR #31 head (dd24f20, its stacked
+// base) .. PR #32 head (3f2b20d). Pinning both commits keeps this check about that
+// phase only: it no longer depends on a branch ref that may be deleted after merge,
+// and it does not fail later, legitimate PRs that do add a reviewed migration.
+const HD_CHAT_002_BASE = "dd24f2091638e1d658eb0ed55ba1ed40a4442696";
+const HD_CHAT_002_HEAD = "3f2b20daf8716cb795210aadec1d81f86410a75f";
+
+test("this phase adds no migration, no new columns and no schema change", async (t) => {
   const { execFileSync } = await import("node:child_process");
-  // The event pins the actual stacked PR base, even when HEAD is a PR merge ref.
-  // Outside a PR run, compare with the feature's documented base branch.
-  const event = process.env.GITHUB_EVENT_PATH
-    ? JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, "utf8"))
-    : null;
-  const base = event?.pull_request?.base?.sha
-    ?? "refs/remotes/origin/fix/hd-chat-001-phase0-logout-privacy";
-  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", `${base}...HEAD`, "--"], { cwd: root, encoding: "utf8" });
+  const present = (sha) => {
+    try {
+      execFileSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: root, stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const missing = [HD_CHAT_002_BASE, HD_CHAT_002_HEAD].filter((sha) => !present(sha));
+  if (missing.length > 0) {
+    // CI checks out full history (fetch-depth: 0), so a missing commit there is a real failure.
+    assert.equal(process.env.CI, undefined, `HD-CHAT-002 range commits missing from history: ${missing.join(", ")}`);
+    t.skip(`HD-CHAT-002 range not in local history (shallow clone?): git fetch origin ${missing.join(" ")}`);
+    return;
+  }
+  const changed = execFileSync("git", ["diff", "--name-only", "--no-renames", HD_CHAT_002_BASE, HD_CHAT_002_HEAD, "--"], { cwd: root, encoding: "utf8" });
+  assert.ok(changed.trim().length > 0, "the pinned range must contain the phase's changes");
   assert.doesNotMatch(changed, /^supabase\//m);
 });

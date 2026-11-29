@@ -185,6 +185,13 @@ begin
         updated_at = clock_timestamp()
   returning generation into v_generation;
 
+  -- Cached page ideas may reflect what was said in chat. First, so the count is
+  -- exact (deleting facts below also invalidates the cache through its trigger).
+  delete from public.ai_gift_cache c
+   using public.people p
+   where p.id = c.person_id and p.user_id = v_user;
+  get diagnostics v_gift_cache = row_count;
+
   -- Confirmed facts whose recorded origin is a chat message or a summary.
   delete from public.memories m
    using public.happy_actions a
@@ -217,11 +224,6 @@ begin
   -- /gift/start budgets have no source turn and stay.
   delete from public.happy_chat_turns where user_id = v_user;
   get diagnostics v_turns = row_count;
-  -- Cached page ideas may reflect what was said in chat.
-  delete from public.ai_gift_cache c
-   using public.people p
-   where p.id = c.person_id and p.user_id = v_user;
-  get diagnostics v_gift_cache = row_count;
 
   return jsonb_build_object(
     'generation', v_generation,

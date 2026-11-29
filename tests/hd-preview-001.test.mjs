@@ -39,10 +39,26 @@ test("route contract: signed-in chat checks persistence before any paid call and
   assert.ok(guard > 0, "persistence guard present");
   assert.ok(guard < route.indexOf("createAssistantChatResponse("), "guard runs before the chat server (and the provider)");
   assert.ok(guard < route.indexOf("readHostedSessionConfig()"), "guard runs before SEC-01 session use");
-  assert.match(route.slice(guard, guard + 600), /\{ error: "ai_not_configured" \},\s*\{ status: 503/);
+  assert.match(route.slice(guard, guard + 600), /\{ error: "memory_unavailable" \},\s*\{ status: 503/);
   const prepare = route.slice(route.indexOf("prepareRequest: async"));
   const guestReturns = prepare.match(/return \{ request: buildGuestAssistantRequest\(clientRequest\) \};/g) ?? [];
   assert.equal(guestReturns.length, 1, "only the unauthenticated path builds a guest request");
   assert.match(prepare, /if \(identity\.kind !== "authenticated" \|\| !identity\.userId\) \{\s*return \{ request: buildGuestAssistantRequest\(clientRequest\) \};/);
   assert.match(prepare, /verified-context-unavailable[\s\S]{0,200}throw error;/);
+});
+
+test("UI: memory_unavailable has its own localized message in all five locales and no retry button", async () => {
+  const { classifyAiAvailabilityError } = await import("../src/lib/assistant/aiAvailability.ts");
+  assert.deepEqual(classifyAiAvailabilityError({ status: 503, error: "memory_unavailable" }), { code: "memory_unavailable", retryAfter: null });
+  assert.deepEqual(classifyAiAvailabilityError({ status: 503, error: "service_unavailable" }), { code: "request_failed", retryAfter: null });
+  for (const locale of ["en", "uk", "pl", "de", "ru"]) {
+    const messages = JSON.parse(await readFile(new URL(`../messages/${locale}/assistant.json`, import.meta.url), "utf8"));
+    const text = messages.conversation.memoryUnavailable;
+    assert.equal(typeof text, "string", locale);
+    assert.ok(text.length > 20 && text.length < 220, locale);
+    assert.doesNotMatch(text, /SUPABASE|service.?role|env|key|config|500|503/i, `${locale}: no technical details`);
+  }
+  const view = await readFile(new URL("../src/components/chat-assistant/ConversationView.tsx", import.meta.url), "utf8");
+  assert.match(view, /code === "memory_unavailable" \? memoryUnavailableLabel/);
+  assert.match(view, /message\.errorCode !== "memory_unavailable" && <button/);
 });

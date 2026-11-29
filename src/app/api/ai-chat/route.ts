@@ -96,7 +96,7 @@ export async function POST(request: Request) {
   if (identity.kind === "authenticated" && identity.userId && !isAssistantPersistenceConfigured()) {
     logOperationalError("assistant-chat", "configuration-missing", { category: "persistence_missing" });
     return Response.json(
-      { error: "ai_not_configured" },
+      { error: "memory_unavailable" },
       { status: 503, headers: { "Cache-Control": "no-store" } },
     );
   }
@@ -344,6 +344,12 @@ export async function POST(request: Request) {
             rlsSession.accessToken,
             { includeGiftHistory: true },
           );
+          // HD-PREVIEW-001: the user's people, events and knowledge are the context.
+          // The repository reports a failed section instead of throwing; without
+          // them the reply would be a context-less one that looks normal.
+          if (homeData.errors.some((failure) => failure.section === "people" || failure.section === "events" || failure.section === "memories")) {
+            throw new Error("verified context incomplete");
+          }
           const taskDecisions = verifiedScope?.type === "task"
             ? await getActiveTaskDecisions(rlsSession.client, { userId: identity.userId, taskId: verifiedScope.taskId })
             : null;

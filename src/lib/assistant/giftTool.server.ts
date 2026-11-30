@@ -97,6 +97,7 @@ export async function runSuggestGiftsTool(input: {
         currency: idea.currency,
         confidence: idea.confidence,
         cautions: idea.cautions,
+        offers: idea.offers ?? [],
         offer: idea.offer
           ? { productName: idea.offer.productName, merchant: idea.offer.merchant, url: idea.offer.url, price: idea.offer.price, currency: idea.offer.currency, checkedAt: idea.offer.checkedAt, urlOrigin: idea.offer.provenance.origin, availability: idea.offer.provenance.availability, productConfirmation: idea.offer.provenance.productConfirmation, priceFreshness: idea.offer.provenance.priceFreshness }
           : null,

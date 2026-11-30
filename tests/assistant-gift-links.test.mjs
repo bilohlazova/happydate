@@ -13,7 +13,7 @@ test("assistant gift link extraction accepts only bounded unique HTTPS links", (
   );
   assert.equal(
     extractAssistantGiftLinks("https://a.test https://b.test https://c.test https://d.test").length,
-    3,
+    4,
   );
 });
 

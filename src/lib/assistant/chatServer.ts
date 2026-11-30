@@ -20,6 +20,8 @@ export type AssistantProviderMessage = AssistantConversationItem | { role: "syst
 export type AssistantProviderOutput = {
   stream: AsyncIterable<string>;
   usage?: Promise<AiTokenUsage | null>;
+  /** Deterministic server-owned cards, appended after the model URL guard. */
+  giftProducts?: Promise<string>;
   /** Optional structured server-only proposal; never accepted from the client. */
   memoryProposal?: unknown | Promise<unknown>;
 };
@@ -297,6 +299,7 @@ export async function createAssistantChatResponse(
     const providerOutput = await provider(messages, abort.signal, budgetReservation);
     const output = Symbol.asyncIterator in providerOutput ? providerOutput : providerOutput.stream;
     const usage = Symbol.asyncIterator in providerOutput ? undefined : providerOutput.usage;
+    const giftProducts = Symbol.asyncIterator in providerOutput ? undefined : providerOutput.giftProducts;
     const memoryProposal = Symbol.asyncIterator in providerOutput ? undefined : providerOutput.memoryProposal;
     const encoder = new TextEncoder();
     const policy = linkPolicy ?? createAssistantLinkPolicy({
@@ -320,6 +323,7 @@ export async function createAssistantChatResponse(
             if (chunk) emit(linkGuard.push(chunk));
           }
           emit(linkGuard.flush());
+          if (giftProducts) emit(await giftProducts);
           if (linkGuard.kept || linkGuard.replaced) logAssistantLinkGuardEvent({ kept: linkGuard.kept, replaced: linkGuard.replaced });
           const actualUsage = await usage;
           if (actualUsage) {

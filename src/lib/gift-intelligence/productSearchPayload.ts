@@ -103,6 +103,18 @@ export function productTermsFromTitle(title: string, locale: string, privatePart
   return terms;
 }
 
+
+// Closed vocabulary: even an unknown lowercase name, diagnosis, address or
+// instruction cannot become a search term. Unknown products fail closed.
+const PUBLIC_PRODUCT_WORDS = new Set(`
+kit embroidery thread threads needle needles organizer hoop craft crafts art paint painting knitting yarn crochet sewing scissors pattern patterns fabric book books notebook journal mug ceramic ceramics cup candle blanket scarf perfume collar leash tea coffee chocolate flowers plant garden gardening tools voucher headphones speaker camera watch puzzle board game games jewelry bracelet necklace earrings bag wallet socks gloves hat lamp pillow cushion diffuser candle cooking baking kitchen spices wine cheese subscription ticket tickets experience travel hiking cycling running fitness sport pottery drawing watercolor pencil pencils brush brushes frame photo album personalized personalised engraving set gift
+набір набори вишивка вишивки вишивання нитки ниток голки голок органайзер п'яльця схема схеми тканина в'язання пряжа шиття ножиці книга книги книжка блокнот чашка керамічна керамічний кераміка свічка плед шарф парфуми браслет намисто сережки сумка гаманець шкарпетки чай кава шоколад квіти рослина сад інструменти сертифікат навушники пазл гра ігри лампа подушка посуд кулінарія випічка спеції рамка альбом
+набор вышивка вышивки вышивания нитки ниток иглы иголки органайзер пяльцы схема схемы ткань вязание пряжа шитье ножницы книга книги блокнот кружка чашка керамика свеча плед шарф духи браслет украшение сумка кошелек носки чай кофе шоколад цветы растение сад инструменты сертификат наушники пазл игра игры лампа подушка посуда специи рамка альбом
+zestaw haft haftu haftowania nici igły organizer tamborek wzór wzory tkanina dzierganie włóczka szycie nożyczki książka książki notes kubek ceramiczny ceramiczna ceramika świeca koc szalik perfumy bransoletka naszyjnik kolczyki torba portfel skarpety herbata kawa czekolada kwiaty roślina ogród narzędzia voucher słuchawki puzzle gra gry lampa poduszka kuchnia przyprawy ramka album smycz obroża
+stickset sticken stickerei garn nadeln organizer stickrahmen muster stoff stricken häkeln nähen schere buch bücher notizbuch tasse keramik keramikbecher kerze decke schal parfum armband kette ohrringe tasche geldbörse socken tee kaffee schokolade blumen pflanze garten werkzeug gutschein kopfhörer puzzle spiel spiele lampe kissen küche gewürze rahmen album halsband leine
+`.trim().split(/\s+/u));
+const PUBLIC_CATEGORIES = new Set("experience book books food_drink flowers electronics beauty home fashion subscription travel hobby other personal pets clothing comfort jewelry".split(" "));
+
 function money(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 && value < 1_000_000 ? Math.round(value * 100) / 100 : null;
 }
@@ -118,10 +130,10 @@ export function buildProductSearchPayload(input: {
   const ideas: ProductSearchIdea[] = [];
   const refs: Array<{ ref: string; index: number }> = [];
   input.ideas.slice(0, MAX_SEARCH_IDEAS).forEach((idea, index) => {
-    const productTerms = productTermsFromTitle(String(idea.title ?? ""), input.locale, parts);
+    const productTerms = productTermsFromTitle(String(idea.title ?? ""), input.locale, parts).filter((term) => PUBLIC_PRODUCT_WORDS.has(term));
     if (!productTerms.length) return;
     const ref = `idea-${index + 1}`;
-    const category = typeof idea.category === "string" && /^[a-z_]{2,40}$/.test(idea.category) ? idea.category : null;
+    const category = typeof idea.category === "string" && PUBLIC_CATEGORIES.has(idea.category) ? idea.category : null;
     ideas.push({ ref, category, productTerms });
     refs.push({ ref, index });
   });

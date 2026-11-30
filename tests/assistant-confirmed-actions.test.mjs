@@ -138,5 +138,5 @@ test("Assistant gift links require an explicit person-scoped confirmation", asyn
   assert.match(modal, /result\.linkId/);
   assert.match(loader, /await saveGiftLink\(await requiredUserId\(\), input\)/);
   assert.match(extractor, /normalizeGiftHttpsUrl/);
-  assert.match(extractor, /MAX_ASSISTANT_GIFT_LINKS = 3/);
+  assert.match(extractor, /MAX_ASSISTANT_GIFT_LINKS = 9/);
 });

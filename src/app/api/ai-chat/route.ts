@@ -1,5 +1,6 @@
 import { logHostedAiAttestation, readHostedSessionConfig } from "@/lib/assistant/hostedTestSession.server";
 import OpenAI from "openai";
+import { giftProductCards } from "@/lib/assistant/giftProductCards";
 import { ASSISTANT_CHAT_CONFIG } from "@/lib/assistant/chatConfig";
 import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration, isAssistantPersistenceConfigured } from "@/lib/assistant/chatEnvironment";
 import { parseAssistantChatRequest } from "@/lib/assistant/chatContract";
@@ -156,6 +157,7 @@ export async function POST(request: Request) {
         ...(giftToolEnabled ? [SUGGEST_GIFTS_TOOL] : []),
       ];
       const params: ChatCompletionCreateParamsStreaming = {
+          store: false,
           model: ASSISTANT_CHAT_CONFIG.model,
           temperature: ASSISTANT_CHAT_CONFIG.temperature,
           max_completion_tokens: ASSISTANT_CHAT_CONFIG.maxOutputTokens,
@@ -173,15 +175,20 @@ export async function POST(request: Request) {
       }));
       const stream = await meteredRound(params);
 
+      let resolveProducts: (cards: string) => void = () => undefined;
+      const giftProducts = new Promise<string>((resolve) => { resolveProducts = resolve; });
       let resolveUsage: (usage: AiTokenUsage | null) => void = () => undefined;
       let resolveMemoryProposal: (proposal: unknown) => void = () => undefined;
       const usage = new Promise<AiTokenUsage | null>((resolve) => { resolveUsage = resolve; });
       const memoryProposal = new Promise<unknown>((resolve) => { resolveMemoryProposal = resolve; });
       return {
         usage,
+        giftProducts,
         memoryProposal: proposalToolEnabled ? memoryProposal : undefined,
         stream: (async function* () {
           let measured: AiTokenUsage | null = null;
+          let productCards = "";
+          let initialText = "";
           const addUsage = (next: AiTokenUsage) => {
             measured = {
               inputTokens: (measured?.inputTokens ?? 0) + next.inputTokens,
@@ -199,7 +206,7 @@ export async function POST(request: Request) {
                 };
               }
               const content = chunk.choices[0]?.delta?.content;
-              if (content) yield content;
+              if (content) initialText += content;
               for (const toolCall of chunk.choices[0]?.delta?.tool_calls ?? []) {
                 const current = toolArguments.get(toolCall.index) ?? { id: "", name: "", arguments: "" };
                 current.id += toolCall.id ?? "";
@@ -230,7 +237,9 @@ export async function POST(request: Request) {
                 memoryGeneration,
               });
               linkPolicy?.allow(offerUrlsFromGiftToolResult(giftResult));
+              productCards = giftProductCards(giftResult);
               const followUpParams: ChatCompletionCreateParamsStreaming = {
+                store: false,
                 model: ASSISTANT_CHAT_CONFIG.model,
                 temperature: ASSISTANT_CHAT_CONFIG.temperature,
                 max_completion_tokens: ASSISTANT_CHAT_CONFIG.maxOutputTokens,
@@ -238,6 +247,7 @@ export async function POST(request: Request) {
                 stream_options: { include_usage: true },
                 messages: [
                   ...messages,
+                  ...(productCards ? [{ role: "system" as const, content: "The app will append verified product cards grouped by gift idea immediately after your reply. Write only a short introduction in the response language and a reminder to check final price and stock; do not repeat the product list, pictures, or URLs." }] : []),
                   {
                     role: "assistant",
                     content: null,
@@ -256,16 +266,19 @@ export async function POST(request: Request) {
               };
               const followUp = await meteredRound(followUpParams);
               let followUpUsage: AiTokenUsage | null = null;
+              let introduction = "";
               for await (const chunk of followUp) {
                 if (chunk.usage) {
                   followUpUsage = { inputTokens: chunk.usage.prompt_tokens, outputTokens: chunk.usage.completion_tokens };
                 }
                 const content = chunk.choices[0]?.delta?.content;
-                if (content) yield content;
+                if (content) { if (productCards) introduction += content; else yield content; }
               }
+              if (productCards) yield introduction.slice(0, 1000);
               if (followUpUsage) addUsage(followUpUsage);
-            }
+            } else if (initialText) yield initialText;
           } finally {
+            resolveProducts(productCards);
             resolveUsage(measured);
             let proposal: unknown;
             const first = [...toolArguments.values()].find((call) => call.name === "propose_memory");

@@ -6,7 +6,7 @@ export function giftProductCards(result: string): string {
     const parsed = JSON.parse(result) as { ideas?: Array<{ title?: string; why?: string; offers?: Array<{ productName?: string; url?: string; imageUrl?: string | null; price?: number | null; currency?: string | null }> }> };
     if (!Array.isArray(parsed.ideas)) return "";
     let content = "";
-    const clean = (value: string) => value.replace(/[\[\]<>\r\n]/g, " ").slice(0, 200);
+    const clean = (value: string) => value.replace(/https?:\/\/\S+/gi, "").replace(/[\[\]<>\r\n]/g, " ").slice(0, 200);
     for (const idea of parsed.ideas.slice(0, 3)) {
       if (!idea.offers?.length) continue;
       let group = `\n\n${clean(idea.title ?? "")}\n${clean(idea.why ?? "")}\n`;

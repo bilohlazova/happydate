@@ -53,3 +53,9 @@ test("model-generated product links still pass through the existing provenance g
   assert.equal(result.replaced,1);
   assert.doesNotMatch(result.text,/invented.test\/fake/);
 });
+
+test("descriptive model text cannot bypass the link guard through a server card", () => {
+  const cards = giftProductCards(JSON.stringify({ideas:[{title:"Gift https://invented.test/title",why:"See https://invented.test/why",offers:[{productName:"Kit https://invented.test/name",url:"https://shop.test/kit"}]}]}));
+  assert.doesNotMatch(cards,/invented\.test/);
+  assert.match(cards,/https:\/\/shop\.test\/kit/);
+});

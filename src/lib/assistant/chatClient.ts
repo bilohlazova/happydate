@@ -4,7 +4,7 @@ import { ASSISTANT_CHAT_LIMITS, type AssistantConversationItem } from "./chatCon
 export function buildConversationHistory(messages: ChatMessage[]): AssistantConversationItem[] {
   const eligible = messages
     .filter((message) => message.status !== "error" && message.status !== "streaming" && message.content.trim())
-    .map(({ role, content }) => ({ role, content: content.trim() }));
+    .map(({ role, content }) => ({ role, content: content.trim().slice(0, ASSISTANT_CHAT_LIMITS.conversationContentLength) }));
   const limited = eligible.slice(-ASSISTANT_CHAT_LIMITS.conversationItems);
   const result: AssistantConversationItem[] = [];
   let characters = 0;

@@ -7,6 +7,7 @@ import { normalizeEvidenceUrl, provenanceFor, type UrlProvenance } from "./urlPr
  * evidence-checked on the server, never trusted blindly from the model.
  */
 export type GiftProductOffer = {
+  imageUrl?: string | null;
   productName: string;
   merchant: string;
   url: string;
@@ -39,7 +40,7 @@ export const giftOffersJsonSchema = {
   properties: {
     offers: {
       type: "array",
-      maxItems: 5,
+      maxItems: 15,
       items: {
         type: "object",
         additionalProperties: false,
@@ -91,6 +92,7 @@ export type OfferValidationInput = {
 export type OfferValidationResult = {
   /** Offer per idea, keyed by normalized idea title. */
   byIdeaKey: Map<string, GiftProductOffer>;
+  allByIdeaKey: Map<string, GiftProductOffer[]>;
   rejected: number;
   rejectedCurrency: number;
   rejectedOverBudget: number;
@@ -112,6 +114,8 @@ export function validateGiftOffers(input: OfferValidationInput): OfferValidation
   const citedHosts = new Set(input.citedUrls.map(hostOf).filter((host): host is string => Boolean(host)));
   const citedExact = new Set(input.citedUrls.map((url) => normalizeEvidenceUrl(url)).filter((url): url is string => Boolean(url)));
   const byIdeaKey = new Map<string, GiftProductOffer>();
+  const allByIdeaKey = new Map<string, GiftProductOffer[]>();
+  const seenUrls = new Set<string>();
   let rejected = 0;
   let rejectedCurrency = 0;
   let rejectedOverBudget = 0;
@@ -123,7 +127,7 @@ export function validateGiftOffers(input: OfferValidationInput): OfferValidation
     const url = typeof raw.url === "string" ? normalizeGiftHttpsUrl(raw.url) : null;
     const productName = clean(raw.productName, 200);
     const merchant = clean(raw.merchant, 100);
-    if (!key || !ideaKeys.has(key) || byIdeaKey.has(key) || !url || !productName || !merchant) { rejected += 1; continue; }
+    if (!key || !ideaKeys.has(key) || (allByIdeaKey.get(key)?.length ?? 0) >= 3 || !url || !productName || !merchant) { rejected += 1; continue; }
     const host = hostOf(url);
     if (!host || !isPublicHost(host) || hasEmbeddedCredentials(url)) { rejected += 1; continue; }
     const evidenceUrl = normalizeEvidenceUrl(url);
@@ -144,13 +148,17 @@ export function validateGiftOffers(input: OfferValidationInput): OfferValidation
       if (!sameCurrency) { rejected += 1; rejectedCurrency += 1; continue; }
       if (price > input.budget.amount) { rejected += 1; rejectedOverBudget += 1; continue; }
     }
-    byIdeaKey.set(key, {
+    if (seenUrls.has(url)) { rejected += 1; continue; }
+    seenUrls.add(url);
+    const offer: GiftProductOffer = {
       productName, merchant, url, price, currency, sourceVerified,
       provenance: provenanceFor("search_sourced"),
       checkedAt: (input.now ?? new Date()).toISOString(),
-    });
+    };
+    if (!byIdeaKey.has(key)) byIdeaKey.set(key, offer);
+    allByIdeaKey.set(key, [...(allByIdeaKey.get(key) ?? []), offer]);
   }
-  return { byIdeaKey, rejected, rejectedCurrency, rejectedOverBudget, rejectedHostOnly, rejectedUnsourced };
+  return { byIdeaKey, allByIdeaKey, rejected, rejectedCurrency, rejectedOverBudget, rejectedHostOnly, rejectedUnsourced };
 }
 
 /** Search-tool market hint from the budget currency, falling back to the UI locale. */

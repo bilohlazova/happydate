@@ -102,7 +102,7 @@ async function runSearch({ suggestions, budget, locale, privateTerms, offers }) 
   console.warn = () => undefined; console.info = () => undefined; console.log = () => undefined;
   try {
     const result = await withAiExecutionScope({ kind: "authenticated", key: "user-search-test" },
-      () => attachProductOffers({ suggestions, budget, locale, privateTerms }),
+      () => attachProductOffers({ suggestions, budget, locale, privateTerms, inspectPage: async (url) => ({ url, image: null }) }),
       { budget: new MemoryAiBudget(100, () => new Date()), limiter: { check: async () => ({ allowed: true, remaining: 10, resetAt: Date.now() + 60_000 }) } });
     return { result, bodies };
   } finally {

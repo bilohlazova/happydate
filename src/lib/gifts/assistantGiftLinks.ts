@@ -2,7 +2,7 @@ import { MAX_GIFT_LINK_URL_LENGTH, normalizeGiftHttpsUrl } from "./giftLinkUrl.t
 import { tokenizeMessageLinks } from "../assistant/messageLinks.ts";
 import { isGiftSearchUrl } from "../assistant/assistantLinkGuard.ts";
 
-export const MAX_ASSISTANT_GIFT_LINKS = 3;
+export const MAX_ASSISTANT_GIFT_LINKS = 9;
 
 /**
  * Product links offered for "save to person" under an assistant reply.
@@ -17,7 +17,7 @@ export function extractAssistantGiftLinks(content: string): string[] {
   const links: string[] = [];
   const seen = new Set<string>();
 
-  for (const token of tokenizeMessageLinks(content)) {
+  for (const token of tokenizeMessageLinks(content.replace(/!\[[^\]]*\]\(\/api\/gift-product-image\?[^\s)]+\)/g, ""))) {
     if (token.type !== "link") continue;
     if (token.href.length > MAX_GIFT_LINK_URL_LENGTH || isGiftSearchUrl(token.href)) continue;
     const normalized = normalizeGiftHttpsUrl(token.href);

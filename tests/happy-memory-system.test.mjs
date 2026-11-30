@@ -84,7 +84,7 @@ test("product offers must be real https pages for shown ideas, in budget and fro
   const unsourced = validateGiftOffers({ ideaTitles: ["Ceramics workshop"], budget, citedUrls: [], offers: [offer()] });
   assert.equal(unsourced.byIdeaKey.size, 0);
   assert.equal(unsourced.rejectedUnsourced, 1);
-  assert.equal(giftOffersJsonSchema.properties.offers.maxItems, 5);
+  assert.equal(giftOffersJsonSchema.properties.offers.maxItems, 15);
   assert.equal(marketCountryFor("PLN", "en"), "PL");
   assert.equal(marketCountryFor(null, "uk"), "UA");
 });

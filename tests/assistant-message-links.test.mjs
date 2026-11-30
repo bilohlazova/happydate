@@ -138,7 +138,7 @@ test("chat renders assistant links through the safe LinkifiedText component", as
   const conversation = await readFile(new URL("../src/components/chat-assistant/ConversationView.tsx", import.meta.url), "utf8");
   const linkified = await readFile(new URL("../src/components/chat-assistant/LinkifiedText.tsx", import.meta.url), "utf8");
   const parser = await readFile(new URL("../src/lib/assistant/messageLinks.ts", import.meta.url), "utf8");
-  assert.match(conversation, /<LinkifiedText text=\{message\.content\} \/>/);
+  assert.match(conversation, /<AssistantProductText text=\{message\.content\} \/>/);
   assert.match(conversation, /message\.role === "assistant"/);
   assert.match(linkified, /target="_blank"/);
   assert.match(linkified, /rel="noopener noreferrer"/);

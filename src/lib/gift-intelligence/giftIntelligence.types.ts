@@ -248,6 +248,7 @@ export interface GiftRecommendationSuggestion {
   learningEvidence?: GiftRecommendationLearningEvidence[];
   /** Real product page found by live search; absent when none was verified. */
   offer?: import("./giftOffers.ts").GiftProductOffer;
+  offers?: import("./giftOffers.ts").GiftProductOffer[];
 }
 
 export interface GiftRecommendationAiResponse {

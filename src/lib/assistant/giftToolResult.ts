@@ -5,12 +5,12 @@
  */
 export function offerUrlsFromGiftToolResult(result: string): string[] {
   try {
-    const parsed = JSON.parse(result) as { ideas?: Array<{ offer?: { url?: unknown } | null }> };
+    const parsed = JSON.parse(result) as { ideas?: Array<{ offers?: Array<{url?: unknown}>; offer?: { url?: unknown } | null }> };
     if (!Array.isArray(parsed.ideas)) return [];
     return parsed.ideas
-      .map((idea) => idea?.offer?.url)
+      .flatMap((idea) => [...(idea?.offers ?? []).map((offer) => offer.url), idea?.offer?.url])
       .filter((url): url is string => typeof url === "string" && url.startsWith("https://"))
-      .slice(0, 10);
+      .slice(0, 15);
   } catch {
     return [];
   }

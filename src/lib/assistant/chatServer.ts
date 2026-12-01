@@ -12,7 +12,6 @@ import { ASSISTANT_BEHAVIOR_MANIFEST } from "./assistantBehaviorManifest.ts";
 import type { AssistantPetContext } from "./petContext.server.ts";
 import { AI_COST_POLICY, estimateInputTokens, estimatedUsd, type AiBudget, type AiBudgetReservation, type AiTokenUsage } from "./aiBudget.ts";
 import { buildAssistantResponsePlan, classifyAssistantResponseIntent } from "./responsePlan.ts";
-import { wellbeingMode } from "./wellbeingConversation.ts";
 import { createAssistantLinkPolicy, createLinkGuardStream, type AssistantLinkPolicy } from "./assistantLinkGuard.ts";
 import { logAssistantLinkGuardEvent } from "../observability/safeLogger.ts";
 
@@ -253,9 +252,7 @@ export async function createAssistantChatResponse(
   const petContext = formatAssistantPetContext(serverPets);
   const messages: AssistantProviderMessage[] = [
     { role: "system", content: buildAssistantSystemPrompt(request.locale) },
-    { role: "system", content: wellbeingMode(request.message) === "emotional_conversation"
-      ? "The user may be sharing something personal. Respond warmly and specifically to their words. Do not automatically redirect to calendar, gifts, or tasks. Ask at most one gentle question when it helps. Do not claim to store their message or act as a therapist."
-      : "The user appears ready to move on from a personal exchange. Acknowledge them briefly, then you may naturally summarize verified upcoming events and offer a practical next step." },
+    { role: "system", content: "Interpret the latest message using the whole conversation. Distinguish emotional sharing, agreement to your previous offer, a choice among prior options, refusal, and a topic change by meaning, not trigger words. For emotional sharing, respond warmly without redirecting to gifts or tasks. For acceptance of a concrete offer, carry it out now using the appropriate tool; preserve the active person, stated budget and previously discussed options. Do not ask for the same agreement again or restart a generic list. Never claim an action or search happened unless the tool actually ran." },
     { role: "system", content: buildAssistantResponsePlan(request) },
     ...(context ? [{ role: "system" as const, content: context }] : []),
     ...(giftOutcomeContext ? [{ role: "system" as const, content: giftOutcomeContext }] : []),

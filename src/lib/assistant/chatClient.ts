@@ -1,10 +1,19 @@
 import type { ChatMessage } from "../../components/chat-assistant/types.ts";
 import { ASSISTANT_CHAT_LIMITS, type AssistantConversationItem } from "./chatContract.ts";
 
+/** Keep all product choices in the context window instead of image signatures. */
+export function compactAssistantProductHistory(content: string): string {
+  if (!/\/api\/gift-product-image\?|(?:Варіант|Вариант|Option|Opcja)\s+\d+[.)]/u.test(content)) return content.trim();
+  return content
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]*\)/g, "$1")
+    .split("\n").map((line) => line.trim().slice(0, 100)).filter(Boolean).join("\n");
+}
+
 export function buildConversationHistory(messages: ChatMessage[]): AssistantConversationItem[] {
   const eligible = messages
     .filter((message) => message.status !== "error" && message.status !== "streaming" && message.content.trim())
-    .map(({ role, content }) => ({ role, content: content.trim().slice(0, ASSISTANT_CHAT_LIMITS.conversationContentLength) }));
+    .map(({ role, content }) => ({ role, content: (role === "assistant" ? compactAssistantProductHistory(content) : content.trim()).slice(0, ASSISTANT_CHAT_LIMITS.conversationContentLength) }));
   const limited = eligible.slice(-ASSISTANT_CHAT_LIMITS.conversationItems);
   const result: AssistantConversationItem[] = [];
   let characters = 0;

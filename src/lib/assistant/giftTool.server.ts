@@ -1,4 +1,6 @@
 import "server-only";
+import { attachProductOffers } from "@/lib/gift-intelligence/giftProductSearch.server";
+import type { GiftRecommendationSuggestion } from "@/lib/gift-intelligence/giftIntelligence.types";
 import {
   findOwnedGiftPerson,
   loadGiftIntelligenceSource,
@@ -26,22 +28,25 @@ export const SUGGEST_GIFTS_TOOL = {
   function: {
     name: SUGGEST_GIFTS_TOOL_NAME,
     description:
-      "Generate fresh, personalised gift ideas for the ACTIVE PERSON using the same engine as the gift page (confirmed memories, pets, notes, past gift feedback, previous gifts). Call it when the user wants gift ideas and you have enough to start; budget and occasion are optional. Present the returned ideas in your own words and add your judgement.",
+      "Generate fresh, personalised gift ideas for the ACTIVE PERSON using the same engine as the gift page (confirmed memories, pets, notes, past gift feedback, previous gifts). Call it whenever the user wants concrete gift options or accepts a prior offer to find products/links, however they phrase it. Resolve their intent from the entire conversation, not particular words. Set idea_source=previous_list to find products for the already discussed list; do not generate replacements. Use previous_idea_numbers to select mentioned numbered options, or [] for all. For a prior offer in prose, put the exact product phrase from that offer in previous_idea_titles; never invent a reference. Set idea_source=fresh only for a new selection. Budget and occasion are optional. The app displays the returned products inline. Do not generate a separate generic list or offer to find links later.",
     strict: true,
     parameters: {
       type: "object",
       properties: {
+        idea_source: { type: "string", enum: ["previous_list", "fresh"] },
+        previous_idea_titles: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 5 },
+        previous_idea_numbers: { type: "array", items: { type: "integer", minimum: 1, maximum: 5 }, maxItems: 5 },
         occasion: { type: ["string", "null"], maxLength: 80 },
         budget_amount: { type: ["number", "null"] },
         budget_currency: { type: ["string", "null"], maxLength: 12 },
       },
-      required: ["occasion", "budget_amount", "budget_currency"],
+      required: ["idea_source", "previous_idea_numbers", "previous_idea_titles", "occasion", "budget_amount", "budget_currency"],
       additionalProperties: false,
     },
   },
 };
 
-export type SuggestGiftsArgs = { occasion?: unknown; budget_amount?: unknown; budget_currency?: unknown };
+export type SuggestGiftsArgs = { idea_source?: unknown; previous_idea_numbers?: unknown; previous_idea_titles?: unknown; occasion?: unknown; budget_amount?: unknown; budget_currency?: unknown };
 
 export function parseSuggestGiftsArgs(raw: string): SuggestGiftsArgs {
   try {
@@ -62,16 +67,31 @@ export async function runSuggestGiftsTool(input: {
   signal?: AbortSignal;
   /** HD-PRIV-001: generation observed when the chat request started. */
   memoryGeneration?: number | null;
+  /** Server-extracted ideas from the preceding assistant offer, not model arguments. */
+  requestedIdeas?: readonly GiftRecommendationSuggestion[];
 }): Promise<string> {
   try {
     const ownedPerson = await findOwnedGiftPerson(input.userId, input.personId);
     if (!ownedPerson) return JSON.stringify({ error: "person_not_available" });
-    const source = await loadGiftIntelligenceSource(ownedPerson);
+
     const occasion = boundedString(input.args.occasion, 80) ?? "general";
     const amount = typeof input.args.budget_amount === "number" && Number.isFinite(input.args.budget_amount)
       && input.args.budget_amount >= 0 && input.args.budget_amount <= 1_000_000_000
         ? input.args.budget_amount
         : null;
+    if (input.requestedIdeas) {
+      if (!input.requestedIdeas.length) return JSON.stringify({ error: "previous_selection_unavailable", ideas: [] });
+      const result = await attachProductOffers({
+        suggestions: input.requestedIdeas.slice(0, 5),
+        budget: { amount, currency: boundedString(input.args.budget_currency, 12) },
+        locale: input.locale,
+        privateTerms: [ownedPerson.name],
+        signal: input.signal,
+        offersPerIdea: 1,
+      });
+      return JSON.stringify({ ideas: result.suggestions, note: "Continue the already discussed ideas. Concrete product links only; do not generate a new generic list." });
+    }
+    const source = await loadGiftIntelligenceSource(ownedPerson);
     const result = await runGiftRecommendationPipeline({
       ownedPerson,
       source,

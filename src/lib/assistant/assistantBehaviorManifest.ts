@@ -7,9 +7,9 @@ import { ASSISTANT_CHAT_CONFIG } from "./chatConfig.ts";
  */
 export const ASSISTANT_BEHAVIOR_MANIFEST = Object.freeze({
   schemaVersion: 1,
-  behaviorVersion: "assistant-2026-11-30.2",
-  promptVersion: "happy-system-prompt-v6",
-  promptFingerprint: "sha256:1bab3113c55252794d9e839714c6e7c0c38961aa8b0717c6e912e0d005afdbe4",
+  behaviorVersion: "assistant-2026-12-01.1",
+  promptVersion: "happy-system-prompt-v7",
+  promptFingerprint: "sha256:40f9da92282aef5720e44235fbb78dcdf6f129316c8b892eab2ffa77b484c1a1",
   contextSchemaVersion: "assistant-context-v12",
   modelConfigVersion: "chat-model-config-v2",
   model: ASSISTANT_CHAT_CONFIG.model,

@@ -102,17 +102,14 @@ test("route accepts structured provider output but never parses assistant text",
 test("the real chat provider uses one same-turn structured propose_memory tool", async () => {
   const route = await read("src/app/api/ai-chat/route.ts");
   assert.match(route, /name: "propose_memory"/);
-  assert.match(route, /tool_choice: "auto"/);
+  assert.match(route, /tool_choice: giftToolEnabled \? "required" as const : "auto"/);
   assert.match(route, /toolArguments/);
   assert.match(route, /JSON\.parse\(first\.arguments\)/);
-  // Memory proposals never cost an extra provider call. The only second round is
-  // the gift tool follow-up, inside the verified gift branch, and every round goes
-  // through the SEC-01 metered boundary (no direct provider client in the route).
+  // Neither memory proposals nor deterministic product cards need another chat round.
   const firstCall = route.indexOf("await meteredRound(params)");
   const giftBranch = route.indexOf("if (giftCall && toolPersonId");
-  const secondCall = route.indexOf("await meteredRound(followUpParams)");
-  assert.ok(firstCall > 0 && giftBranch > firstCall && secondCall > giftBranch);
-  assert.equal(route.indexOf("await meteredRound(", secondCall + 1), -1);
+  assert.ok(firstCall > 0 && giftBranch > firstCall);
+  assert.equal(route.indexOf("await meteredRound(", firstCall + 1), -1);
   assert.equal(route.split("chat.completions.create(").length - 1, 1, "one provider call site, inside meteredRound");
   assert.match(route, /runMeteredAiStream\(\{\s*feature: "chat"/);
   assert.match(route, /withAiExecutionScope\(identity,/);

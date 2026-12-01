@@ -264,6 +264,7 @@ async function runPipeline(input: GiftPipelineInput) {
   // dropped when search is unavailable; they just carry no offer.
   const withOffers = await attachProductOffers({
     suggestions: validated.suggestions,
+    offersPerIdea: input.surface === "chat" ? 1 : 3,
     budget: giftRecommendationContext.budget,
     locale,
     privateTerms: searchPrivateTerms,

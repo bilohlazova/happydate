@@ -1,5 +1,6 @@
 import { logHostedAiAttestation, readHostedSessionConfig } from "@/lib/assistant/hostedTestSession.server";
 import OpenAI from "openai";
+import { previousGiftIdeas, RESPOND_TO_USER_TOOL } from "@/lib/assistant/giftShoppingTurn";
 import { giftProductCards } from "@/lib/assistant/giftProductCards";
 import { ASSISTANT_CHAT_CONFIG } from "@/lib/assistant/chatConfig";
 import { getAssistantEnvironmentStatus, getMissingAssistantConfiguration, isAssistantPersistenceConfigured } from "@/lib/assistant/chatEnvironment";
@@ -154,7 +155,7 @@ export async function POST(request: Request) {
             },
           },
         }] : []),
-        ...(giftToolEnabled ? [SUGGEST_GIFTS_TOOL] : []),
+        ...(giftToolEnabled ? [SUGGEST_GIFTS_TOOL, RESPOND_TO_USER_TOOL] : []),
       ];
       const params: ChatCompletionCreateParamsStreaming = {
           store: false,
@@ -164,7 +165,7 @@ export async function POST(request: Request) {
           stream: true,
           stream_options: { include_usage: true },
           messages,
-          ...(tools.length ? { tools, tool_choice: "auto" as const } : {}),
+          ...(tools.length ? { tools, tool_choice: giftToolEnabled ? "required" as const : "auto" as const } : {}),
       };
       // Every model round is its own metered call (SEC-01): rate limit,
       // concurrency lease, daily budget and hosted-session accounting.
@@ -224,59 +225,45 @@ export async function POST(request: Request) {
             const calls = [...toolArguments.values()];
             const giftCall = giftToolEnabled ? calls.find((call) => call.name === SUGGEST_GIFTS_TOOL_NAME) : undefined;
             if (giftCall && toolPersonId && identity.userId) {
+              const giftArgs = parseSuggestGiftsArgs(giftCall.arguments);
+              const selectedIdeas = giftArgs.idea_source === "previous_list" ? previousGiftIdeas(messages.filter((message) => message.role !== "system"), giftArgs.previous_idea_numbers, giftArgs.previous_idea_titles) : [];
               const giftResult = await runSuggestGiftsTool({
                 userId: identity.userId,
                 personId: toolPersonId,
                 locale: normalizeLocale(toolLocale) ?? DEFAULT_LOCALE,
                 args: withDefaultBudget(
-                  withoutUnstatedBudget(parseSuggestGiftsArgs(giftCall.arguments), (amount) => isStatedBudgetAmount(amount, { userTexts: toolUserTexts, entries: toolBudgetEntries })),
+                  withoutUnstatedBudget(giftArgs, (amount) => isStatedBudgetAmount(amount, { userTexts: toolUserTexts, entries: toolBudgetEntries })),
                   toolDefaultBudget,
                 ),
                 eventId: verifiedScope?.type === "event" || verifiedScope?.type === "task" ? verifiedScope.eventId : null,
                 signal,
                 memoryGeneration,
+                requestedIdeas: giftArgs.idea_source === "previous_list" ? selectedIdeas : undefined,
               });
               linkPolicy?.allow(offerUrlsFromGiftToolResult(giftResult));
-              productCards = giftProductCards(giftResult);
-              const followUpParams: ChatCompletionCreateParamsStreaming = {
-                store: false,
-                model: ASSISTANT_CHAT_CONFIG.model,
-                temperature: ASSISTANT_CHAT_CONFIG.temperature,
-                max_completion_tokens: ASSISTANT_CHAT_CONFIG.maxOutputTokens,
-                stream: true,
-                stream_options: { include_usage: true },
-                messages: [
-                  ...messages,
-                  ...(productCards ? [{ role: "system" as const, content: "The app will append verified product cards grouped by gift idea immediately after your reply. Write only a short introduction in the response language and a reminder to check final price and stock; do not repeat the product list, pictures, or URLs." }] : []),
-                  {
-                    role: "assistant",
-                    content: null,
-                    tool_calls: calls.map((call) => ({
-                      id: call.id,
-                      type: "function" as const,
-                      function: { name: call.name, arguments: call.arguments || "{}" },
-                    })),
-                  },
-                  ...calls.map((call) => ({
-                    role: "tool" as const,
-                    tool_call_id: call.id,
-                    content: call === giftCall ? giftResult : JSON.stringify({ status: "received" }),
-                  })),
-                ],
-              };
-              const followUp = await meteredRound(followUpParams);
-              let followUpUsage: AiTokenUsage | null = null;
-              let introduction = "";
-              for await (const chunk of followUp) {
-                if (chunk.usage) {
-                  followUpUsage = { inputTokens: chunk.usage.prompt_tokens, outputTokens: chunk.usage.completion_tokens };
-                }
-                const content = chunk.choices[0]?.delta?.content;
-                if (content) { if (productCards) introduction += content; else yield content; }
+              productCards = giftProductCards(giftResult, toolLocale);
+              // Cards are the answer. No extra prose round, generic list or
+              // second offer to search is allowed after the user requested products.
+              if (!productCards) {
+                const notices: Record<string, string> = {
+                  uk: "Не вдалося зараз підтвердити конкретні товари для цієї підбірки. Спробуйте пошук ще раз трохи пізніше — я не підмінятиму результат вигаданими посиланнями.",
+                  pl: "Nie udało się teraz potwierdzić konkretnych produktów. Spróbuj ponownie za chwilę.",
+                  en: "I could not confirm concrete products for this selection right now. Please try the search again shortly.",
+                  de: "Ich konnte gerade keine konkreten Produkte bestätigen. Bitte versuche die Suche gleich erneut.",
+                  ru: "Сейчас не удалось подтвердить конкретные товары для этой подборки. Попробуйте поиск чуть позже.",
+                };
+                yield notices[toolLocale] ?? notices.en;
               }
-              if (productCards) yield introduction.slice(0, 1000);
-              if (followUpUsage) addUsage(followUpUsage);
-            } else if (initialText) yield initialText;
+            } else {
+              const normalReply = calls.find((call) => call.name === "respond_to_user");
+              if (normalReply) {
+                try {
+                  const value = JSON.parse(normalReply.arguments) as { reply?: unknown };
+                  if (typeof value.reply === "string") yield value.reply.slice(0, 3000);
+                } catch { if (initialText) yield initialText; }
+              } else if (initialText) yield initialText;
+            }
+
           } finally {
             resolveProducts(productCards);
             resolveUsage(measured);

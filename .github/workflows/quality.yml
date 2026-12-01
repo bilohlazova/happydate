@@ -273,7 +273,8 @@ jobs:
 
   ios-simulator:
     name: iOS Simulator shell
-    runs-on: macos-15
+    # Explicit Intel pool avoids the macos-15 arm64 acquisition backlog.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       CI: "true"

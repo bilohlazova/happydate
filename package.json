@@ -74,6 +74,7 @@
     "date-holidays": {
       "js-yaml": "5.4.3",
       "moment": "2.31.0"
-    }
+    },
+    "cross-spawn": "7.1.0"
   }
 }

@@ -5,7 +5,7 @@ export const runtime = "nodejs";
 export const maxDuration = 10;
 
 // Signed, bounded, public raster assets only. No user cookies, authorization,
-// referrer or browser IP is forwarded to the merchant. Redirects fail closed.
+// referrer or browser IP is forwarded to the merchant. Every redirect is independently checked.
 export async function GET(request: Request) {
   const params = new URL(request.url).searchParams;
   const url = params.get("url") ?? "";

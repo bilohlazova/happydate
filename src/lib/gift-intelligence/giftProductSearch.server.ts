@@ -161,7 +161,11 @@ export async function attachProductOffers(input: {
         if (!page) return null;
         return { ...candidate, imageUrl: page.image ? productImageProxyUrl(page.image) : null };
       }));
-      const offers = checked.filter((offer): offer is NonNullable<typeof offer> => offer !== null).slice(0, input.offersPerIdea === 1 ? 1 : 3);
+      const available = checked.filter((offer): offer is NonNullable<typeof offer> => offer !== null);
+      // For an inline visual choice, prefer a matching candidate with a real
+      // merchant photo; keep search ranking stable among photographed products.
+      if (input.offersPerIdea === 1) available.sort((a, b) => Number(Boolean(b.imageUrl)) - Number(Boolean(a.imageUrl)));
+      const offers = available.slice(0, input.offersPerIdea === 1 ? 1 : 3);
       if (!offers.length) return idea;
       const offer = offers[0];
       const cautions = idea.cautions.includes("verify_availability") ? idea.cautions : [...idea.cautions, "verify_availability" as const];

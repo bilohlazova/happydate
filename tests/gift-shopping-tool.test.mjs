@@ -11,7 +11,7 @@ registerHooks({resolve(specifier,context,next){
     export async function loadGiftIntelligenceSource(){throw Error('continuation must not generate a fresh list');}
     export async function saveGiftIdeas(){throw Error('must not save a new set of ideas');}
   `)};
-  if(/productPage\.server(?:\.ts)?$/.test(specifier)) return {shortCircuit:true,url:"data:text/javascript,"+encodeURIComponent(`export async function inspectProductPage(url){return {url,image:'https://cdn.shop.test/photo.jpg'};}`)};
+  if(/productPage\.server(?:\.ts)?$/.test(specifier)) return {shortCircuit:true,url:"data:text/javascript,"+encodeURIComponent(`export async function inspectProductPage(url){return {url,image:url.endsWith('-a')?null:'https://cdn.shop.test/photo.jpg'};}`)};
   return next(specifier,context);
 }});
 process.env.NEXT_PUBLIC_SUPABASE_URL="https://synthetic-project.supabase.invalid";
@@ -33,7 +33,7 @@ test("continuing five ideas performs exactly one public product-search call, wit
     assert.equal(body.store,false);
     assert.doesNotMatch(JSON.stringify(body),/PrivateName|personal note|owner/);
     const payload=JSON.parse(body.input);assert.equal(payload.ideas.length,5);
-    const offers=payload.ideas.map((idea,i)=>({ideaTitle:idea.ref,productName:`Product ${i+1}`,merchant:"Shop",url:`https://shop.test/kit-${i+1}`,price:100,currency:"PLN"}));
+    const offers=payload.ideas.flatMap((idea,i)=>["a","b"].map(suffix=>({ideaTitle:idea.ref,productName:`Product ${i+1}`,merchant:"Shop",url:`https://shop.test/kit-${i+1}-${suffix}`,price:100,currency:"PLN"})));
     return Response.json({id:"resp",object:"response",status:"completed",created_at:0,model:"gpt-4.1-mini",output:[{type:"web_search_call",id:"ws",status:"completed",action:{type:"search",sources:offers.map(x=>({type:"url",url:x.url}))}},{type:"message",id:"msg",role:"assistant",status:"completed",content:[{type:"output_text",text:JSON.stringify({offers}),annotations:[]}]}],usage:{input_tokens:100,output_tokens:100,total_tokens:200}});
   };
   try{
@@ -41,7 +41,7 @@ test("continuing five ideas performs exactly one public product-search call, wit
     const parsed=JSON.parse(result);
     assert.equal(calls,1);
     assert.equal(parsed.ideas.length,5);
-    for(const idea of parsed.ideas){assert.equal(idea.offers.length,1);assert.match(idea.offers[0].imageUrl,/^\/api\/gift-product-image\?/);}
+    for(const idea of parsed.ideas){assert.equal(idea.offers.length,1);assert.match(idea.offers[0].imageUrl,/^\/api\/gift-product-image\?/);assert.match(idea.offers[0].url,/-b$/,"prefer a matching candidate with a real photo");}
     const unresolved=JSON.parse(await runSuggestGiftsTool({userId:"owner",personId:"mom",locale:"uk",args:{},requestedIdeas:[]}));
     assert.equal(unresolved.error,"previous_selection_unavailable");assert.equal(calls,1,"a missing old choice must not become a fresh list");
     const rejected=JSON.parse(await runSuggestGiftsTool({userId:"foreign",personId:"mom",locale:"uk",args:{},requestedIdeas}));
